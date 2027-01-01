@@ -1,0 +1,10 @@
+/target
+/rocm
+/rocm.tar.gz
+/models
+*.log
+*.profile
+logs/
+*.gguf
+*.eprof
+settings.json

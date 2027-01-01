@@ -1,0 +1,92 @@
+// The experts: how they lie in memory, the same way in RAM and on both cards, and how the processor computes those that neither card holds.
+use super::avx2;
+use std::arch::x86_64::*;
+
+pub const L: usize = 768;
+pub const I: usize = 4096;
+pub const W_NIB: usize = I * L / 2;
+pub const W_SCL: usize = I * L / 32;
+/// One expert: [W1 nibbles][W1 scales][W2 nibbles][W2 scales], the same bytes in RAM and in VRAM.
+///
+/// The activation between W1 and W2 is a squared ReLU: about 84% of its results are exactly zero, and then that column of W2 does
+/// not matter. So W2 lies column by column, and only the columns that count are ever read. In pieces of 128 rows: a column is 64
+/// bytes, byte i = row i (low nibble) and row i + 64 (high). A block of 32 columns shares 128 scales, four at a time for the rows
+/// 2i, 2i + 1, 2i + 64, 2i + 65.
+pub const SLOT: usize = 2 * (W_NIB + W_SCL);
+
+#[cfg(test)] static LUT: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
+
+/// Rows r0..r1 of the first layer of one expert, activation included.
+pub unsafe fn layer1(e: *const u8, lat: *const f32, r0: usize, r1: usize, inter: *mut f32) {
+    let s = e.add(W_NIB);
+    avx2::gemv::<24>(e, s, lat, r0, r1, inter);
+    avx2::act(inter.add(r0), r1 - r0);
+}
+pub const ROWS: usize = 128; // rows of W2 in one piece
+pub const PIECES: usize = L / ROWS;
+/// The same for the first layer.
+pub const PARTS: usize = 16;
+/// Piece `q` of the second layer: rows q * 128 .. + 128. Reads only the columns whose input is not zero.
+pub unsafe fn layer2(e: *const u8, inter: *const f32, q: usize, out: *mut f32) { avx2::layer2(e, inter, q, out) }
+/// The same for the tokens that share an expert while writing, one after the other.
+pub unsafe fn first(e: *const u8, x: &[*const f32], r0: usize, r1: usize, mid: &[*mut f32]) { for (&x, &to) in x.iter().zip(mid) { layer1(e, x, r0, r1, to); } }
+pub unsafe fn second(e: *const u8, mid: &[*const f32], q: usize, out: &[*mut f32]) { for (&m, &to) in mid.iter().zip(out) { layer2(e, m, q, to); } }
+/// Brings W2 from the order of the file (rows of blocks: one scale, then 16 bytes for 32 columns) into the one above.
+/// Only the pieces `qs`; `src` begins with the first of them, `dst` is all of W2.
+pub unsafe fn pack2(src: *const u8, dst: *mut u8, qs: std::ops::Range<usize>) {
+    let low = _mm_set1_epi8(15);
+    for q in qs.clone() {
+        for b in 0..I / 32 {
+            let from = |r: usize| src.add((((q - qs.start) * ROWS + r) * (I / 32) + b) * 17);
+            let to = dst.add(q * I * 64 + b * 32 * 64);
+            for g in 0..4 {
+                let (mut x, mut y) = ([_mm_setzero_si128(); 16], [_mm_setzero_si128(); 16]);
+                for i in 0..16 {
+                    let (u, v) = (_mm_loadu_si128(from(g * 16 + i).add(1) as _), _mm_loadu_si128(from(g * 16 + i + 64).add(1) as _));
+                    x[i] = _mm_or_si128(_mm_and_si128(u, low), _mm_slli_epi16::<4>(_mm_and_si128(v, low)));
+                    y[i] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16::<4>(u), low), _mm_andnot_si128(low, v));
+                }
+                for (m, first) in [(&mut x, 0), (&mut y, 16)] {
+                    for _ in 0..4 { // four perfect shuffles turn rows into columns
+                        let o = *m;
+                        for i in 0..8 { m[2 * i] = _mm_unpacklo_epi8(o[i], o[i + 8]); m[2 * i + 1] = _mm_unpackhi_epi8(o[i], o[i + 8]); }
+                    }
+                    for i in 0..16 { _mm_storeu_si128(to.add((first + i) * 64 + g * 16) as _, m[i]); }
+                }
+            }
+            let sc = dst.add(W_NIB + q * I / 32 * ROWS + b * ROWS);
+            for i in 0..32 { for (k, r) in [2 * i, 2 * i + 1, 2 * i + 64, 2 * i + 65].into_iter().enumerate() { *sc.add(i * 4 + k) = *from(r); } }
+        }
+    }
+}
+
+/// One whole expert for many tokens. `lat[t]` and `out[t]` are 768 floats each.
+pub unsafe fn expert(e: *const u8, lat: &[*const f32], out: &[*mut f32], tmp: &mut Vec<f32>) {
+    tmp.resize(lat.len() * I, 0.0);
+    let base = tmp.as_mut_ptr();
+    let mid: Vec<*mut f32> = (0..lat.len()).map(|t| base.add(t * I)).collect();
+    avx2::gemm::<24>(e, e.add(W_NIB), lat, I, &mid);
+    for m in &mid { avx2::act(*m, I); }
+    for q in 0..PIECES { for (&m, &to) in mid.iter().zip(out) { layer2(e, m, q, to); } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn second_layer_by_columns() {
+        let mut x = 12345u64;
+        let mut rnd = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
+        let src: Vec<u8> = (0..W_SCL * 17).map(|i| if i % 17 == 0 { 110 + (rnd() % 12) as u8 } else { rnd() as u8 }).collect();
+        #[repr(align(64))] #[derive(Clone)] struct A(#[allow(dead_code)] [u8; 64]);
+        let mut e = vec![A([0; 64]); SLOT / 64];
+        let p = e.as_mut_ptr() as *mut u8;
+        unsafe { pack2(src.as_ptr(), p.add(W_NIB + W_SCL), 0..PIECES) };
+        let inter: Vec<f32> = (0..I).map(|_| if rnd() % 6 == 0 { (rnd() % 1000) as f32 / 100.0 } else { 0.0 }).collect();
+        let mut out = vec![0f32; L];
+        for q in 0..PIECES { unsafe { layer2(p, inter.as_ptr(), q, out.as_mut_ptr()) }; }
+        for r in 0..L {
+            let want: f64 = (0..I).map(|c| { let b = &src[(r * 128 + c / 32) * 17..]; let v = b[1 + c % 16] >> (c % 32 / 16 * 4) & 15; LUT[v as usize] as f64 * f32::from_bits((b[0] as u32) << 23) as f64 * inter[c] as f64 }).sum();
+            assert!((out[r] as f64 - want).abs() < 1e-4 * want.abs().max(0.1), "row {r}: {} instead of {want}", out[r]);
+        }
+    }
+}

@@ -1,0 +1,24 @@
+# RedChonk as a service. Put the folder and a user who may use the card (group render) in, then
+#   sudo cp deploy/redchonk.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now redchonk
+[Unit]
+Description=NemoChonk Nano 95B on RedChonk (:8082)
+After=network-online.target
+StartLimitIntervalSec=900
+StartLimitBurst=3
+
+[Service]
+User=CHANGE_ME
+ExecStart=/CHANGE/ME/redchonk/start.sh serve --port 8082
+Restart=on-failure
+# the driver needs a few seconds to give back the memory of the engine before
+RestartSec=20
+# never SIGKILL while its kernels run: that can take the driver with it
+KillSignal=SIGTERM
+TimeoutStartSec=300
+TimeoutStopSec=120
+# so that the experts' threads get the processor when they need it
+LimitNICE=-5
+MemorySwapMax=0
+
+[Install]
+WantedBy=multi-user.target

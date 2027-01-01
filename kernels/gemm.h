@@ -1,0 +1,276 @@
+// Matrix times matrix on the matrix units, for prompts.
+#pragma once
+#include "gemv.h"
+
+// ================================================================ prefill GEMM on the WMMA units
+// Each wave computes P*16 tokens x Q*16 weight rows in registers; TW x NW waves share one staged tile of KS columns in LDS.
+// The matrix unit does 70 T mult-adds/s, fetching operands from LDS is what limits it: big register tiles reuse each fetch.
+// How operands and results lie in the lanes: see `mmul` in prelude.h.
+// Indexed [8 columns][row], so that the lanes of a wave read adjacent 16-byte pieces: no LDS bank conflicts.
+template <int T, int N, int KS> struct Tile { f16x8 x[KS / 8][T]; f16x8 w[KS / 8][N]; };
+template <int P, int Q> struct Acc { f32x8 c[P][Q]; };
+// MX4C is unpacked by lanes that write 16 rows of 8 columns each. In the same place of every slab of 8 columns those would lie in the same few
+// banks of the group's memory and wait for each other; so each slab has its rows in
+// another of four orders (eight were no faster and made registers spill). The idea is Pyroclast's (0.7.5).
+template <int FMT> DEV int row_at(int r, int slab) { return FMT == MX4C ? r ^ (slab & 3) : r; }
+
+// Two of four bytes as f16: a byte b below the high byte 0x64 is the number 1024 + b. Exact, two weights at a time.
+DEV f16x2 i8_pair(u32 b, u32 which) { return __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, b, which)) - (f16)1152; }
+// Results for rows row0 .. of a matrix with K columns; `xrow(t)`: where the inputs of token t are, of which there are `cnt`.
+template <int FMT, int TW, int NW, int P, int Q, int KS, class XRow>
+DEV void gemm(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc) {
+    constexpr int NT = TW * NW * 32, TT = TW * P * 16, NN = NW * Q * 16;
+    const int l = tid(), wave = l >> 5, n = l & 15;
+    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+#pragma unroll
+        for (int i = 0; i < Q; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += KS) {
+#pragma unroll
+        for (int q = l; q < TT * (KS / 8); q += NT) {
+            const int t = q / (KS / 8), off = (q % (KS / 8)) * 8;
+            f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (t < cnt) v = *(const f16x8*)(xrow(t) + k0 + off);
+            m.x[off / 8][t] = v;
+        }
+        if constexpr (FMT == Q8) {
+#pragma unroll
+            for (int q = l; q < NN * (KS / 16); q += NT) {
+                const int r = q / (KS / 16), off = (q % (KS / 16)) * 16, row = row0 + r;
+                f16x8 lo = {0, 0, 0, 0, 0, 0, 0, 0}, hi = lo;
+                if (row < rows) {
+                    const i64 at = q8_at(row, k0 + off, K);
+                    const u32x4 v = *(const u32x4*)(w + at);
+                    const f16 sc = ((const f16*)s)[at >> 5];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const u32 b = v[i] ^ 0x80808080u;  // weight + 128
+                        const f16x2 p = i8_pair(b, 0x04010400u) * sc, q = i8_pair(b, 0x04030402u) * sc;
+                        f16x8& d = i < 2 ? lo : hi;
+                        const int o = (i & 1) * 4;
+                        d[o] = p.x; d[o + 1] = p.y; d[o + 2] = q.x; d[o + 3] = q.y;
+                    }
+                }
+                m.w[off / 8][r] = lo;
+                m.w[off / 8 + 1][r] = hi;
+            }
+        } else if constexpr (FMT == MX4) {
+#pragma unroll
+            for (int q = l; q < NN * (KS / 32); q += NT) {
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32, row = row0 + r;
+                const i64 b = ((i64)row * K + k0 + off) >> 5;
+                const u32x4 v = ((const u32x4*)w)[b];
+                const f16 sc = (f16)(0.5f * e8m0(s[b]));
+                f16x8 e[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const u32 lo = mx_hi(v[i], v[i] << 4), hi = mx_hi(v[i] >> 4, v[i]);
+                    const f16x2 p0 = pair_lo(lo) * sc, p1 = pair_hi(lo) * sc, p2 = pair_lo(hi) * sc, p3 = pair_hi(hi) * sc;
+                    const int o = (i & 1) * 4;
+                    f16x8& d = e[i >> 1];
+                    f16x8& g = e[2 + (i >> 1)];
+                    d[o] = p0.x; d[o + 1] = p0.y; d[o + 2] = p1.x; d[o + 3] = p1.y;
+                    g[o] = p2.x; g[o + 1] = p2.y; g[o + 2] = p3.x; g[o + 3] = p3.y;
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) m.w[off / 8 + i][r] = e[i];
+            }
+        } else if constexpr (FMT == MX4C) {                // a lane turns 8 columns x 16 rows; whole tiles of 128 rows only
+#pragma unroll
+            for (int q = l; q < NN / 16 * (KS / 8); q += NT) {
+                const int cg = q % (KS / 8), bg = q / (KS / 8), piece = row0 / 128 + (bg >> 3), at = (bg & 7) * 8, c0 = k0 + cg * 8;
+                const u32x4 sv = *(const u32x4*)(s + (i64)piece * (K / 32 * 128) + (c0 >> 5) * 128 + at * 2);
+                u32x2 v[8];
+#pragma unroll
+                for (int c = 0; c < 8; ++c) v[c] = *(const u32x2*)(w + (i64)piece * (K * 64) + (c0 + c) * 64 + at);
+                f16x8 e[16];
+#pragma unroll
+                for (int c = 0; c < 8; ++c)
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const u32 lo = mx_hi(v[c][h], v[c][h] << 4), hi = mx_hi(v[c][h] >> 4, v[c][h]);
+                        const f16x2 p0 = pair_lo(lo), p1 = pair_hi(lo), p2 = pair_lo(hi), p3 = pair_hi(hi);
+                        e[h * 4][c] = p0.x; e[h * 4 + 1][c] = p0.y; e[h * 4 + 2][c] = p1.x; e[h * 4 + 3][c] = p1.y;
+                        e[8 + h * 4][c] = p2.x; e[9 + h * 4][c] = p2.y; e[10 + h * 4][c] = p3.x; e[11 + h * 4][c] = p3.y;
+                    }
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    const f16 sc = (f16)(0.5f * e8m0((u8)(sv[(i & 7) >> 1] >> ((i & 1) * 8 + (i >> 3) * 16))));
+                    m.w[cg][row_at<FMT>((bg >> 3) * 128 + at + (i & 7) + (i >> 3) * 64, cg)] = e[i] * sc;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int q = l; q < NN * (KS / 8); q += NT) {
+                const int r = q / (KS / 8), off = (q % (KS / 8)) * 8, row = row0 + r;
+                f16x8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (row < rows) v = *(const f16x8*)((const f16*)w + (i64)row * K + k0 + off);
+                m.w[off / 8][r] = v;
+            }
+        }
+        barrier();
+        if (t0 < cnt)
+#pragma unroll
+        for (int st = 0; st < KS / 16; ++st) {
+            Operand fa[P], fb[Q];
+            if constexpr (FMT == MX4C) {
+                // the weights stay in registers for all blocks of tokens; those are fetched one block at a time, so that fewer registers are in use
+#pragma unroll
+                for (int i = 0; i < Q; ++i) {
+                    fb[i].lo = m.w[st * 2][row_at<FMT>(n0 + i * 16 + n, st * 2)];
+                    fb[i].hi = m.w[st * 2 + 1][row_at<FMT>(n0 + i * 16 + n, st * 2 + 1)];
+                }
+#pragma unroll
+                for (int j = 0; j < P; ++j) {
+                    Operand f;
+                    f.lo = m.x[st * 2][t0 + j * 16 + n];
+                    f.hi = m.x[st * 2 + 1][t0 + j * 16 + n];
+#pragma unroll
+                    for (int i = 0; i < Q; ++i) acc.c[j][i] = mmul(f, fb[i], acc.c[j][i]);
+                }
+                continue;
+            }
+#pragma unroll
+            for (int j = 0; j < P; ++j) {
+                fa[j].lo = m.x[st * 2][t0 + j * 16 + n];
+                fa[j].hi = m.x[st * 2 + 1][t0 + j * 16 + n];
+            }
+#pragma unroll
+            for (int i = 0; i < Q; ++i) {
+                fb[i].lo = m.w[st * 2][row_at<FMT>(n0 + i * 16 + n, st * 2)];
+                fb[i].hi = m.w[st * 2 + 1][row_at<FMT>(n0 + i * 16 + n, st * 2 + 1)];
+            }
+#pragma unroll
+            for (int j = 0; j < P; ++j)
+#pragma unroll
+                for (int i = 0; i < Q; ++i) acc.c[j][i] = mmul(fa[j], fb[i], acc.c[j][i]);
+        }
+        barrier();
+    }
+}
+// As `gemm`, with the same numbers, but the next KS columns are on their way from memory into registers while these are multiplied, so the waves
+// do not stand still for them. From Pyroclast 0.7 (LICENSE-PYROCLAST-MIT). Q8 and F16P only: with the experts' formats it
+// gained nothing. The tokens lie in another order in every slab of 8 columns (`xr`), so that the lanes of a wave read different banks of the group's memory.
+template <int FMT, int TW, int NW, int P, int Q, int KS, class XRow>
+DEV void gemm_ahead(Tile<TW * P * 16, NW * Q * 16, KS>& m, const u8* w, const u8* s, int K, int row0, int rows, int cnt, XRow xrow, Acc<P, Q>& acc) {
+    static_assert((FMT == Q8 || FMT == F16P) && KS == 32);
+    constexpr bool PLAIN = FMT == F16P;
+    constexpr int NT = TW * NW * 32, TT = TW * P * 16, NN = NW * Q * 16;
+    constexpr int XN = TT * (KS / 8), WN = NN * (KS / (PLAIN ? 8 : 32)); // pieces of a step
+    constexpr int NX = (XN + NT - 1) / NT, NB = (WN + NT - 1) / NT;                      // and of a lane
+    auto xr = [](int t, int slab) { return t ^ (slab * 2); };
+    const int l = tid(), wave = l >> 5, n = l & 15;
+    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+#pragma unroll
+        for (int i = 0; i < Q; ++i) acc.c[j][i] = (f32x8){0, 0, 0, 0, 0, 0, 0, 0};
+    f16x8 xs[NX];
+    u32x4 ws[NB][PLAIN ? 1 : 2];
+    f16 sc[NB];
+    auto read = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < NX; ++i) {
+            const int q = l + i * NT, t = q / (KS / 8), off = (q % (KS / 8)) * 8;
+            xs[i] = (f16x8){0, 0, 0, 0, 0, 0, 0, 0};
+            if (q < XN && t < cnt) xs[i] = *(const f16x8*)(xrow(t) + k0 + off);
+        }
+#pragma unroll
+        for (int i = 0; i < NB; ++i) {
+            const int q = l + i * NT;
+            if constexpr (PLAIN) {
+                const int r = q / (KS / 8), off = (q % (KS / 8)) * 8;
+                ws[i][0] = (u32x4){0, 0, 0, 0};
+                if (q < WN && row0 + r < rows) ws[i][0] = *(const u32x4*)((const f16*)w + (i64)(row0 + r) * K + k0 + off);
+            } else {
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
+#pragma unroll
+                for (int h = 0; h < 2; ++h) ws[i][h] = (u32x4){0, 0, 0, 0};
+                sc[i] = 0;
+                if (q < WN && row0 + r < rows) {
+                    const i64 at = (i64)q8_at(row0 + r, k0 + off, K);
+                    ws[i][0] = *(const u32x4*)(w + at); ws[i][1] = *(const u32x4*)(w + at + 16);
+                    sc[i] = ((const f16*)s)[at >> 5];
+                }
+            }
+        }
+    };
+    read(0);
+#pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += KS) {
+#pragma unroll
+        for (int i = 0; i < NX; ++i) {
+            const int q = l + i * NT, slab = q % (KS / 8);
+            if (q < XN) m.x[slab][xr(q / (KS / 8), slab)] = xs[i];
+        }
+#pragma unroll
+        for (int i = 0; i < NB; ++i) {
+            const int q = l + i * NT;
+            if constexpr (PLAIN) {
+                if (q < WN) m.w[q % (KS / 8)][q / (KS / 8)] = __builtin_bit_cast(f16x8, ws[i][0]);
+            } else {
+                const int r = q / (KS / 32), off = (q % (KS / 32)) * 32;
+                f16x8 e[4];
+#pragma unroll
+                for (int v = 0; v < 8; ++v) {
+                    const u32 b = ws[i][v >> 2][v & 3] ^ 0x80808080u;   // weight + 128
+                    const f16x2 p = i8_pair(b, 0x04010400u) * sc[i], u = i8_pair(b, 0x04030402u) * sc[i];
+                    f16x8& d = e[v >> 1];
+                    const int o = (v & 1) * 4;
+                    d[o] = p.x; d[o + 1] = p.y; d[o + 2] = u.x; d[o + 3] = u.y;
+                }
+                if (q < WN)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) m.w[off / 8 + j][r] = e[j];
+            }
+        }
+        if (k0 + KS < K) read(k0 + KS);
+        barrier();
+        if (t0 < cnt)
+#pragma unroll
+        for (int st = 0; st < KS / 16; ++st) {
+            Operand fa[P], fb[Q];
+#pragma unroll
+            for (int j = 0; j < P; ++j) {
+                fa[j].lo = m.x[st * 2][xr(t0 + j * 16 + n, st * 2)];
+                fa[j].hi = m.x[st * 2 + 1][xr(t0 + j * 16 + n, st * 2 + 1)];
+            }
+#pragma unroll
+            for (int i = 0; i < Q; ++i) {
+                fb[i].lo = m.w[st * 2][n0 + i * 16 + n];
+                fb[i].hi = m.w[st * 2 + 1][n0 + i * 16 + n];
+            }
+#pragma unroll
+            for (int j = 0; j < P; ++j)
+#pragma unroll
+                for (int i = 0; i < Q; ++i) acc.c[j][i] = mmul(fa[j], fb[i], acc.c[j][i]);
+        }
+        barrier();
+    }
+}
+// Calls store(token in tile, weight row in tile, value) for every result of this lane.
+template <int TW, int P, int Q, class Store> DEV void gemm_out(const Acc<P, Q>& acc, Store store) {
+    const int l = tid(), wave = l >> 5, n = l & 31;
+    const int t0 = (wave % TW) * P * 16, n0 = (wave / TW) * Q * 16;
+#pragma unroll
+    for (int j = 0; j < P; ++j)
+#pragma unroll
+        for (int i = 0; i < Q; ++i)
+#pragma unroll
+            for (int q = 0; q < 8; ++q) store(mm_token(t0 + j * 16, n, q), n0 + i * 16 + (n & 15), acc.c[j][i][q]);
+}
+
+// The groups that run side by side should share what they read: neighbours go along the tokens, or with `rows` along the weight rows
+// (`rows_first` in hip.rs). The numbers are the same either way.
+struct GemmArgs { const u8* w; const u8* s; const f16* x; f16* y; i32 T, K, N, rows; };
+template <int FMT, bool ACT, int TW, int NW, int P, int Q, int KS> DEV void dense_gemm(const GemmArgs& a) {
+    LDS Tile<TW * P * 16, NW * Q * 16, KS> m;
+    const int t0 = (a.rows ? gidy() : gid()) * TW * P * 16, r0 = (a.rows ? gid() : gidy()) * NW * Q * 16;
+    Acc<P, Q> c;
+    gemm_ahead<FMT, TW, NW, P, Q, KS>(m, a.w, a.s, a.K, r0, a.N, a.T - t0, [&](int t) { return a.x + (i64)(t0 + t) * a.K; }, c);
+    gemm_out<TW, P, Q>(c, [&](int t, int r, f32 v) {
+        if (t0 + t < a.T && r0 + r < a.N) a.y[(i64)(t0 + t) * a.N + r0 + r] = (f16)(ACT ? act(v) : v);
+    });
+}

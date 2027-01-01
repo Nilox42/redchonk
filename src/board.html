@@ -1,0 +1,184 @@
+<!doctype html>
+<!-- RedChonk's dashboard. It is built into the program (src/board.rs), loads nothing from anywhere else, and asks this server for /dashboard every two seconds while it can be seen. -->
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RedChonk</title><link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f5f5f3,#151514);--card:light-dark(#fff,#1f1f1d);--in:light-dark(#f5f5f3,#2a2a27);--fg:light-dark(#1d1d1b,#eeeeea);--mut:light-dark(#62625c,#a3a39b);--track:light-dark(#e6e6e1,#33332f);
+--acc:light-dark(#c2410c,#fb8a4c);--ok:light-dark(#15803d,#4ade80);--bad:light-dark(#b91c1c,#f87171);--b:light-dark(#2563a8,#6cb0f5);--c:light-dark(#7a5a00,#e0b84a)}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header,main,#chat{max-width:1080px;margin:auto;padding:14px 16px}header{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline;padding-bottom:0}h1{font-size:20px;margin:0}h2{font-size:14px;margin:0 0 10px;font-weight:600}h2 span{font-weight:400}
+nav{display:flex;gap:4px;margin-left:auto}nav a{color:var(--mut);text-decoration:none;padding:7px 12px;border-radius:8px}nav a[aria-current]{background:var(--card);color:var(--fg);font-weight:600}
+main{display:grid;gap:14px}main>*{min-width:0}main.old{opacity:.5}section,.note{background:var(--card);border-radius:12px;padding:16px;min-width:0}.note{max-width:1048px;margin:14px auto 0}p{margin:0 0 10px}p:last-child{margin:0}
+.mut{color:var(--mut);font-size:13px}#state{font-weight:600}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,45%),1fr));gap:14px}.tiles b{display:block;white-space:nowrap;font-size:22px;font-weight:600;line-height:1.35}.eight{grid-template-columns:repeat(auto-fit,minmax(max(min(180px,45%),22%),1fr))}.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
+.row{display:flex;justify-content:space-between;gap:12px;margin-top:8px}.row>:last-child{text-align:right;overflow-wrap:anywhere}.bar{height:6px;border-radius:3px;background:var(--track);overflow:hidden;margin-top:4px}.bar i{display:block;height:100%;background:var(--acc)}
+.split{display:flex;gap:2px;height:12px}.gap{margin:16px 0 6px}.low svg{height:56px}.low>:nth-child(3){margin-top:10px}
+svg{display:block;width:100%;height:150px;overflow:visible;border-bottom:1px solid var(--track)}.plot{position:relative;margin-top:14px}.axis{display:flex;justify-content:space-between;color:var(--mut);font-size:12px;margin-top:4px}
+.peak{position:absolute;font-size:11px;font-weight:600;line-height:12px;white-space:nowrap;text-shadow:0 0 2px var(--card),0 0 2px var(--card),0 0 4px var(--card),0 0 4px var(--card)}
+.key{display:inline-flex;align-items:center;gap:6px;margin-right:14px;font-size:13px;color:var(--mut)}.key i{width:10px;height:10px;border-radius:2px}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}th{font-weight:500;color:var(--mut);font-size:13px}th,td{text-align:right;padding:5px 10px}th:first-child,td:first-child{text-align:left;padding-left:0}th:last-child,td:last-child{padding-right:0}
+button,select,textarea{font:inherit;color:var(--fg);background:var(--in);border-radius:8px}button{border:0;padding:8px 14px;cursor:pointer}button.go{background:var(--acc);color:light-dark(#fff,#151514);font-weight:600}button:disabled{opacity:.5;cursor:default}
+select{padding:8px 10px;border:1px solid var(--track)}:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+body.chat{height:100dvh;display:flex;flex-direction:column}body.chat header,body.chat #chat{width:100%}#chat{flex:1;min-height:0}.conv{height:100%;display:flex;flex-direction:column;gap:10px;background:var(--card);border-radius:12px;padding:14px}.top,.write{display:flex;gap:8px}.write{align-items:flex-end}
+.log{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:16px;min-height:0;overscroll-behavior:contain}.user{align-self:flex-end;max-width:85%;background:var(--in);border-radius:12px;padding:9px 13px}.text{white-space:pre-wrap;overflow-wrap:anywhere}.body{display:grid;gap:10px}.foot{margin-top:6px}
+textarea{flex:1;min-width:0;padding:9px 11px;border:1px solid var(--track);resize:none;field-sizing:content;min-height:42px;max-height:35dvh}
+pre{margin:0;font:13px/1.5 ui-monospace,monospace;overflow-x:auto}code{font:.9em ui-monospace,monospace;background:var(--in);border-radius:4px;padding:1px 4px}.code{background:var(--in);border-radius:8px;padding:8px 12px;min-width:0}.code .row{margin:0 0 6px;font-size:13px;color:var(--mut)}
+.think{margin-bottom:8px;color:var(--mut)}.think summary{cursor:pointer;font-size:13px}.think pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 system-ui,sans-serif;padding:8px 0 0 14px}.mini{padding:3px 8px;font-size:13px;background:none;color:var(--mut)}.mini:hover{color:var(--fg)}
+.line:empty,.pics:empty{display:none}.pics{display:flex;flex-wrap:wrap;gap:12px}.pics>*{position:relative}.pics img{display:block;height:110px;max-width:100%;object-fit:cover;border-radius:8px}.pics+.text{margin-top:8px}.tray{padding:7px 7px 0 0}.tray img{height:64px}
+.x{position:absolute;top:-7px;right:-7px;width:24px;height:24px;padding:0;border-radius:50%;line-height:1;background:var(--fg);color:var(--bg)}
+@media(max-width:700px){textarea,select{font-size:16px}header,main,#chat{padding-left:10px;padding-right:10px}}
+</style></head><body>
+<header><h1>RedChonk</h1><span id="state" role="status"></span><span id="what" class="mut"></span><nav aria-label="Pages"><a href="#">Overview</a><a href="#chat">Chat</a></nav></header>
+<div id="note" class="note" role="status" hidden></div><main id="main"></main><div id="chat" hidden></div>
+<script>
+'use strict';
+const $=i=>document.getElementById(i),n=(v,d=0,u='')=>v==null||isNaN(v)?'–':v.toLocaleString('en',{maximumFractionDigits:d,minimumFractionDigits:d})+u;
+const el=(t,x,...k)=>{const e=document.createElement(t);if(x!=null)e.textContent=x;e.append(...k.filter(q=>q!=null));return e},cls=(e,c)=>(e.className=c,e),col=(e,c)=>(e.style.color=`var(--${c})`,e);
+const big=v=>v==null?'–':v>=1e6?n(v/1e6,v<1e7?2:1)+' M':v>=1e4?n(v/1e3)+' K':n(v),rate=v=>v==null?'–':v>=1e9?n(v/1e9,1)+' GB/s':n(v/1e6,v<1e7?1:0)+' MB/s',per=v=>n(v,v&&v<10?1:0,' /s'),gib=v=>n(v,1);
+const dur=s=>s<60?n(Math.floor(s))+' s':s<3600?Math.floor(s/60)+' min':s<86400?Math.floor(s/3600)+' h '+Math.floor(s%3600/60)+' min':Math.floor(s/86400)+' d '+Math.floor(s%86400/3600)+' h';
+const clock=(t,s)=>new Date(t*1000).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',...(s?{second:'2-digit'}:{})}),share=(a,b)=>b>0?100*a/b:null,avg=(a,b)=>b>0?a/b:null;
+const tile=(a,b,c)=>el('section',null,cls(el('span',a),'mut'),el('b',b),cls(el('span',c),'mut'));
+const sec=(t,sub,...k)=>{const h=el('h2',t+' ');if(sub)h.append(cls(el('span',sub),'mut'));return el('section',null,h,...k)};
+const row=(a,b,p)=>{const r=el('div',null,cls(el('div',null,a instanceof Node?a:cls(el('span',a),'mut'),b instanceof Node?b:el('span',b)),'row'));if(p!=null){const i=el('i');i.style.width=Math.max(0,Math.min(100,p))+'%';r.append(cls(el('div',null,i),'bar'))}return r};
+const two=(...k)=>cls(el('div',null,...k),'two');
+
+// ---- Charts
+const NS='http://www.w3.org/2000/svg',sv=(t,a)=>{const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);return e};
+const key=(a,c)=>{const i=el('i');i.style.background=`var(--${c})`;const e=cls(el('span',null,i),'key');e.append(a);return e},legend=k=>el('div',null,...k.map(q=>key(...q)));
+// The numbers at the highest points of a chart. all: per series its colour and points [x, y, value, time], x from 0 (left) to 1, y from 0 (top) to 1. The first is the highest;
+// another one counts if it is some way off and the line has gone down by a tenth of the chart in between. Where two would cover each other, one goes below its point or is left out.
+function peaks(all,fmt){
+ const found=[],used=[],W=.13,H=.1;
+ for(const [c,p] of all){
+  const got=[],top=p.map((_,i)=>i).filter(i=>p[i][2]>0&&(!i||p[i-1][1]>=p[i][1])&&(i===p.length-1||p[i+1][1]>p[i][1])).sort((a,b)=>p[a][1]-p[b][1]);
+  const apart=(i,g)=>{if(Math.abs(p[i][0]-p[g][0])<W)return false;for(let k=Math.min(i,g);k<=Math.max(i,g);k++)if(p[k][1]>=p[i][1]+.1)return true;return false};
+  for(const i of top){if(got.length===(all.length>1?2:3))break;if(got.every(g=>apart(i,g))){found.push([got.length,c,...p[i]]);got.push(i)}}}
+ return found.sort((a,b)=>a[0]-b[0]).flatMap(([,c,x,y,v,t])=>{
+  const free=q=>q+H<=1&&used.every(u=>Math.abs(u[0]-x)>=W||Math.abs(u[1]-q)>=H),above=free(y-H);if(!above&&!free(y+.02))return[];used.push([x,above?y-H:y+.02]);
+  const e=col(cls(el('span',fmt(v)),'peak'),c);e.title=fmt(v)+', '+clock(t,true);e.style.left=100*x+'%';e.style.top=100*y+'%';e.style.transform=`translate(${x<.05?0:x>.95?-100:-50}%,${above?'calc(-100% - 2px)':'3px'})`;return[e]})}
+// The last 15 minutes. series: [index in a point of F, colour]; least: the chart is never lower than that.
+function lines(series,fmt,least){
+ const t1=S.now,t0=t1-900,pts=F.filter(p=>p[0]>=t0),max=Math.max(least,...pts.flatMap(p=>series.map(q=>p[q[0]]||0))),X=t=>(t-t0)/900,Y=v=>(146-v/max*140)/150;
+ const s=sv('svg',{viewBox:'0 0 900 150',preserveAspectRatio:'none',role:'img','aria-label':'Chart, highest '+fmt(max)});
+ for(const [i,c] of series){let d='',last=null;for(const p of pts){if(p[i]==null){last=null;continue}d+=(last!=null&&p[0]-last<=20?'L':'M')+(900*X(p[0])).toFixed(1)+' '+(150*Y(p[i])).toFixed(1);last=p[0]}
+  s.append(sv('path',{d,fill:'none',stroke:`var(--${c})`,'stroke-width':2,'vector-effect':'non-scaling-stroke','stroke-linejoin':'round','stroke-linecap':'round'}))}
+ const tops=peaks(series.map(([i,c])=>[c,pts.filter(p=>p[i]!=null).map(p=>[X(p[0]),Y(p[i]),p[i],p[0]])]),fmt);
+ return el('div',null,cls(el('div','up to '+fmt(max)),'mut'),cls(el('div',null,s,...tops),'plot'),cls(el('div',null,el('span',clock(t0)),el('span','now')),'axis'))}
+const split=k=>{const all=k.reduce((a,q)=>a+q[2],0)||1;return el('div',null,cls(el('div',null,...k.map(([,c,v])=>{const i=el('i');i.style.width=100*v/all+'%';i.style.background=`var(--${c})`;return i})),'bar split'),...k.map(([a,c,v,t])=>row(key(a,c),t||n(100*v/all,0,' %'))))};
+
+// ---- Overview. S: what the server has said last, P: the time before; F: per five seconds [time, tokens written, into the main card, out of it, into the helper, out of it, experts that stay, experts for one chunk, % of guesses that came true]
+let S=null,P=null,F=[],lost=null,timer=0;
+const SINCE='last 15 minutes',busy=()=>S.slots.filter(s=>s.phase!=='idle');
+const points=past=>past.slice(1).map((b,i)=>{const a=past[i],s=b[0]-a[0],d=k=>(b[k]-a[k])/s;return[b[0],d(1),d(2),d(3),d(4),d(5),d(6),d(7),share(b[8]-a[8],b[9]-a[9])]});
+// A rate per second between the last two answers of the server; at first the newest in F, at place i.
+const now=(f,i)=>P&&S.now>P.now?(f(S)-f(P))/(S.now-P.now):F.length?F[F.length-1][i]:null;
+function card(c,name){return sec(name,c.name,row('Load',n(c.busy,0,' %'),c.busy),row('Memory',`${gib(c.used)} of ${gib(c.total)} GiB`,share(c.used,c.total)),row('Hotspot',col(el('span',n(c.hot,0,' °C')),c.hot>=100?'bad':'fg')),row('Memory temperature',n(c.mem,0,' °C')),
+ row('Power',n(c.watts,0,' W')+(c.cap?`, limit ${n(c.cap)} W`:'')),row('Fan',n(c.fan,0,' rpm')),row('Clock',n(c.mhz,0,' MHz')))}
+function overview(){
+ const t=S.totals,[on,helps,all]=S.experts,pair=S.cards.length>1||helps>0,names=pair?['Main card','Helper card']:['Graphics card'],last=S.last||{},writes=S.slots.some(s=>s.phase==='writing'),speed=writes?now(s=>s.totals.tokens,1):null,out=[];
+ const tiles=[tile('Writing speed',n(speed||last.predicted_per_second||null,0,' tok/s'),speed?'right now, all chats together':last.predicted_per_second?'last answer':'nothing written yet'),
+  tile('Average writing',n(avg(t.wrote,t.write_s),0,' tok/s'),'per chat, '+big(t.wrote)+' tokens'),tile('Average reading',n(avg(t.read,t.read_s),0,' tok/s'),big(t.read)+' tokens'),
+  tile('Prompt from cache',n(share(t.cached,t.cached+t.read),0,' %'),big(t.cached)+' tokens not read again'),tile('Guesses that came true',n(share(...S.guesses),0,' %'),big(S.guesses[1])+' tokens guessed ahead'),
+  tile(pair?'Experts on the cards':'Experts on the card',n(share(on+helps,all),0,' %'),pair?`${n(on)} and ${n(helps)} of ${n(all)}`:`${n(on)} of ${n(all)}`),
+  tile('Longest chat',big(t.longest),'tokens'),tile('Requests',n(t.requests),'since the start')];
+ if(S.stored)tiles.push(tile('Chats on the SSD',n(S.stored[0]),S.stored[0]?n(S.stored[1]/2**30,1)+' GiB, kept when the PC is off':'long ones are kept there'));
+ out.push(cls(el('div',null,...tiles),tiles.length===8?'tiles eight':'tiles'),sec('Writing speed',SINCE+', all chats together',lines([[1,'acc']],v=>n(v,0,' tok/s'),20)));
+ out.push(two(sec('Chats at once',`up to ${S.slots.length}, ${n(S.ctx)} tokens each`+(S.waiting?`, ${S.waiting} waiting`:''),...S.slots.map((s,j)=>{const used=s.prompt+s.written;return row(`${j+1}. ${s.phase}`+(s.phase==='writing'?`, ${n(s.written)} tokens so far`:''),n(used)+' tokens',100*used/S.ctx)})),
+  sec('This PC','',row('RAM in use',`${gib(S.ram[1]-S.ram[0])} of ${gib(S.ram[1])} GiB`,share(S.ram[1]-S.ram[0],S.ram[1])),...(S.drive?[row('SSD temperature',col(el('span',`${n(S.drive[0])} °C, it warns at ${n(S.drive[1])} °C`),S.drive[0]>=S.drive[1]?'bad':'fg'))]:[]),row('RedChonk has been running for',dur(S.up)))));
+ const cards=S.cards.map((c,j)=>card(c,names[j]));
+ const wire=j=>{const c=S.cards[j]||{};return sec(`RAM and ${names[j].toLowerCase()}`,SINCE+(c.link?`, limit ${rate(c.link)} each way`:''),legend([['To the card: '+rate(now(s=>s.links[j][0],2+2*j)),'acc'],['Back: '+rate(now(s=>s.links[j][1],3+2*j)),'b']]),lines([[2+2*j,'acc'],[3+2*j,'b']],rate,1e6))};
+ const moved=sec('Experts moved to the '+names[0].toLowerCase(),SINCE,cls(el('div',null,legend([['To stay: '+per(now(s=>s.moved[0],6)),'acc']]),lines([[6,'acc']],per,5),legend([['For one part of a prompt: '+per(now(s=>s.moved[1],7)),'c']]),lines([[7,'c']],per,5)),'low'),row('Since the start',`${big(S.moved[0])} to stay, ${big(S.moved[1])} for one part of a prompt`));
+ const where=(a,f)=>[[names[0],'acc',a[0]],...(pair?[[names[1],'b',a[1]]]:[]),[f,'c',a[2]]];
+ const experts=sec('Experts','where they are, and who calculated them while writing',split(where([on,helps,all-on-helps],'RAM only').map(q=>[...q,n(q[2])])),cls(el('p','Used since the start'),'mut gap'),split(where(S.used,'Processor')));
+ out.push(...(pair?[...(cards.length?[two(...cards)]:[]),two(wire(0),wire(1))]:[two(...cards,wire(0))]),two(moved,experts));
+ const g=S.places.filter(q=>q[0]>0),tried=P?S.guesses[1]-P.guesses[1]:0;
+ out.push(two(sec('Guesses that came true',SINCE,legend([['Now: '+(tried?n(100*(S.guesses[0]-P.guesses[0])/tried,0,' %'):'–'),'acc']]),lines([[8,'acc']],v=>n(v,0,' %'),100)),
+  sec('Guesses by position','tokens guessed ahead, since the start',...(g.length?g.map(([a,b],j)=>row(`${j+1}. guess, tried ${big(a)} times`,n(share(b,a),0,' %'),share(b,a))):[el('p','None yet.')]))));
+ const END={stop:'finished',length:'length limit',tool_calls:'tool call',cancelled:'cancelled'},from=r=>n(share(r.cached,r.prompt),0,' %')+(r.from?` (${r.from})`:'');
+ const body=S.requests.map(r=>el('tr',null,...[clock(r.at,true),n(r.prompt),from(r),n(r.read_s,1,' s'),n(r.wrote),n(r.speed||null,0,' tok/s'),n(share(...r.guesses),0,' %'),r.wrote?n(r.on_cards,0,' %'):'–',END[r.end]||r.end].map(x=>el('td',x))));
+ const none=el('td','No requests yet');none.colSpan=9;
+ out.push(sec('Last requests','',cls(el('div',null,el('table',null,el('thead',null,el('tr',null,...['Time','Prompt','From cache','Read in','Wrote','Speed','Guesses right',pair?'Experts on cards':'Experts on card','Ended'].map(x=>el('th',x)))),el('tbody',null,...(body.length?body:[el('tr',null,none)])))),'scroll')));
+ return out}
+function draw(){
+ const chat=location.hash==='#chat',m=$('main');document.body.className=chat?'chat':'';m.hidden=chat;$('chat').hidden=!chat;
+ document.querySelectorAll('nav a').forEach(a=>{const x=(a.hash==='#chat')===chat;x?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current')});
+ if(chat&&!UI)build();
+ const b=S&&S.state==='ok'?busy().length:0,[w,c]=lost?['No answer','bad']:!S?['',null]:S.state!=='ok'?['Loading','acc']:b?[`${b} of ${S.slots.length} chats busy`+(S.waiting?`, ${S.waiting} waiting`:''),'acc']:['Idle','ok'];
+ if($('state').textContent!==w)$('state').textContent=w;if(c)col($('state'),c);if(S)$('what').textContent=S.version+', '+S.model;
+ const note=lost?`RedChonk has not answered since ${clock(lost,true)}. It may have been stopped. This page goes on trying.`:S&&S.state!=='ok'?`The model is loading, for ${dur(S.up)} now.`:'';
+ if($('note').textContent!==note)$('note').textContent=note;$('note').hidden=!note;m.className=lost?'old':'';
+ if(chat){info();return}
+ if(!S||S.state!=='ok'||lost)return;
+ const sel=getSelection();if(sel&&!sel.isCollapsed&&m.contains(sel.anchorNode))return; // somebody is copying a number
+ const old=m.querySelector('.scroll'),x=old?old.scrollLeft:0;m.replaceChildren(...overview());m.querySelector('.scroll').scrollLeft=x}
+async function tick(){
+ clearTimeout(timer);if(document.hidden)return;
+ try{const r=await fetch('/dashboard',{signal:AbortSignal.timeout(6000)}),j=await r.json();if(!r.ok)throw Error();P=S&&S.state==='ok'&&S.up<=j.up?S:null;S=j;F=j.state==='ok'?points(j.past):[];lost=null}catch(e){lost=lost||Date.now()/1000}
+ try{draw()}finally{clearTimeout(timer);timer=setTimeout(tick,2000)}}
+
+// ---- Chat: one conversation, kept in this tab only. The page is built once; afterwards only what changes is touched, so typing and scrolling are left alone.
+let UI=null,msgs=[],pics=[],run=null,adding=0,why='';
+const btn=(t,f,c)=>{const b=el('button',t);b.type='button';b.onclick=f;if(c)b.className=c;return b},isPic=u=>typeof u==='string'&&u.startsWith('data:image/');
+try{const m=JSON.parse(sessionStorage.getItem('chat')||'[]');if(Array.isArray(m))msgs=m.filter(x=>x&&typeof x.content==='string'&&(x.role==='user'||x.role==='assistant'))}catch(e){}
+function keep(){try{sessionStorage.removeItem('chat');if(msgs.length)sessionStorage.setItem('chat',JSON.stringify(msgs))}catch(e){}} // too many pictures for the browser: then it lasts until the page is loaded again
+// Pictures are made small enough once, when they are chosen, and stay the same from then on: the engine knows a picture again by its bytes.
+const MOST=8,LONGEST=1540;
+async function shrink(f){const url=URL.createObjectURL(f),b=new Image();try{b.src=url;await b.decode();
+ const W=b.naturalWidth,H=b.naturalHeight,k=Math.min(1,LONGEST/Math.max(W,H)),c=el('canvas'),g=c.getContext('2d');c.width=Math.max(1,Math.round(W*k));c.height=Math.max(1,Math.round(H*k));g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.imageSmoothingQuality='high';g.drawImage(b,0,0,c.width,c.height);
+ let u=f.type==='image/png'?c.toDataURL('image/png'):'';if(!u||u.length>2e6)u=c.toDataURL('image/jpeg',.92);if(!W||!H||!isPic(u))throw Error();return u}finally{URL.revokeObjectURL(url)}}
+async function attach(files){why='';adding++;tray();for(const f of files)try{const u=await shrink(f);if(pics.length>=MOST){why=`At most ${MOST} pictures per message.`;break}pics.push(u);tray()}catch(e){why=(f.name||'The file')+' could not be read as a picture.'}adding--;tray()}
+const image=u=>{const i=el('img');i.src=u;i.alt='Picture';return i};
+function tray(){UI.tray.replaceChildren(...pics.map((u,j)=>{const x=btn('×',()=>{pics.splice(j,1);why='';tray()},'x');x.setAttribute('aria-label',`Remove picture ${j+1}`);return el('div',null,image(u),x)}));UI.why.textContent=adding?'Preparing the pictures…':why;info()}
+const inline=t=>t.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/).map(x=>x[0]==='`'&&x.length>2?el('code',x.slice(1,-1)):x.startsWith('**')&&x.length>4?el('b',x.slice(2,-2)):x);
+async function copy(t,b){try{await navigator.clipboard.writeText(t)}catch(e){const a=el('textarea');a.value=t;document.body.append(a);a.select();document.execCommand('copy');a.remove()}b.textContent='Copied';setTimeout(()=>b.textContent='Copy',1500)}
+// Code blocks, headings, bold words and code within a line; everything else stays as the model wrote it. Only text is ever put into the page, never HTML.
+function md(t){return t.split(/^[ \t]*```/m).flatMap((p,i)=>{
+ if(i%2){const k=p.indexOf('\n'),code=k<0?'':p.slice(k+1),b=btn('Copy',()=>copy(code,b),'mini');return[cls(el('div',null,cls(el('div',null,el('span',(k<0?p:p.slice(0,k)).trim()||'code'),b),'row'),el('pre',code)),'code')]}
+ p=i?p.replace(/^[ \t]*\n/,''):p;return p.trim()?[cls(el('div',null,...p.trim().split('\n').flatMap((l,j)=>{const h=l.match(/^#{1,6} (.*)/);return[j?'\n':'',...(h?[el('b',h[1])]:inline(l))]})),'text')]:[]})}
+const facts=s=>[s.speed?n(s.speed)+' tok/s':'',s.wrote!=null?n(s.wrote)+' tokens':'',s.prompt!=null?`prompt ${n(s.prompt)} tokens`+(s.cached?`, ${n(s.cached)} of them from the cache`:''):'',s.first!=null?'first word after '+n(s.first,1)+' s':'',s.end==='length'?'stopped at the length limit':s.end==='stopped'?'stopped by you':''].filter(Boolean).join(' · ');
+function bubble(m){
+ const r=cls(el('div'),m.role);
+ if(m.role==='user'){const p=(m.images||[]).filter(isPic);if(p.length)r.append(cls(el('div',null,...p.map(image)),'pics'));if(m.content||!p.length)r.append(cls(el('div',m.content),'text'));return{r,up(){}}}
+ const pre=el('pre'),sum=el('summary'),d=cls(el('details',null,sum,pre),'think'),body=cls(el('div'),'body'),err=col(el('div'),'bad'),foot=cls(el('div'),'mut foot');r.append(d,body,err,foot);
+ const up=()=>{const last=msgs[msgs.length-1]===m,live=run&&last;d.hidden=!m.think;if(m.think){sum.textContent=live&&!m.content?'Thinking…':'Thoughts';if(pre.textContent!==m.think)pre.textContent=m.think}body.replaceChildren(...md(m.content));err.textContent=m.error||'';
+  if(live)foot.textContent=m.content||m.think?'':'Waiting for the first word…';
+  else{const b=btn('Copy',()=>copy(m.content,b),'mini');foot.replaceChildren(facts(m.stats||{})+' ',...(m.content?[b]:[]),...(last?[btn('Try again',()=>{if(run)return;msgs.pop();answer()},'mini')]:[]))}};
+ up();return{r,up}}
+function show(){UI.bub=msgs.map(bubble);UI.log.replaceChildren(...(msgs.length?UI.bub.map(b=>b.r):[cls(el('p','Write something to try the model. The chat stays in this tab: closing the tab forgets it here.'),'mut')]));UI.log.scrollTop=1e9;tray()}
+function info(){
+ if(!UI)return;const m=msgs[msgs.length-1],s=run&&m?m.stats:null;UI.go.textContent=run?'Stop':'Send';UI.go.className=run?'':'go';UI.go.disabled=!run&&adding>0;UI.add.hidden=!(S&&S.sees);
+ UI.line.textContent=s?[s.first!=null?(m.content?'Writing':'Thinking'):S&&S.state!=='ok'?'Waiting for the model to load':S&&S.waiting?'Waiting for a free place, or reading':'Reading the prompt',n((performance.now()-run.t0)/1000,1)+' s'].join(', '):''}
+function build(){
+ const log=cls(el('div'),'log'),box=el('textarea'),go=btn('Send',()=>run?run.stop.abort():submit(),'go'),line=cls(el('div'),'mut line'),note=cls(el('div'),'mut line'),eff=el('select'),file=el('input'),add=btn('Picture',()=>file.click()),strip=cls(el('div'),'pics tray');
+ box.rows=2;box.placeholder='Message';box.setAttribute('aria-label','Message');eff.setAttribute('aria-label','Thinking');note.setAttribute('role','status');
+ eff.append(...[['low','Thinking: low'],['none','No thinking'],['high','Thinking: high'],['max','Thinking: max']].map(([v,t])=>{const o=el('option',t);o.value=v;return o}));
+ file.type='file';file.accept='image/*';file.multiple=file.hidden=true;file.onchange=()=>{const f=[...file.files];file.value='';attach(f);box.focus()};
+ box.onpaste=e=>{const f=[...e.clipboardData.files].filter(x=>x.type.startsWith('image/'));if(f.length&&S&&S.sees){e.preventDefault();attach(f)}};
+ box.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&!matchMedia('(pointer:coarse)').matches){e.preventDefault();submit()}};
+ const fresh=btn('New chat',()=>{if(run)run.stop.abort();run=null;msgs=[];pics=[];why='';keep();show();box.focus()});
+ $('chat').append(cls(el('div',null,cls(el('div',null,fresh,eff),'top'),log,line,note,strip,cls(el('div',null,add,file,box,go),'write')),'conv'));
+ UI={log,box,go,line,why:note,eff,add,tray:strip,bub:[]};show();box.focus()}
+function submit(){const t=UI.box.value.trim();if(!t&&!pics.length||run||adding)return;msgs.push({role:'user',content:t,...(pics.length?{images:pics}:{})});UI.box.value='';pics=[];why='';answer()}
+async function answer(){
+ const chat=msgs,m={role:'assistant',content:'',think:'',stats:{}},s=m.stats,stop=new AbortController(),t0=performance.now(),mine=run={stop,t0};
+ const parts=x=>(x.images||[]).length?[...x.images.map(url=>({type:'image_url',image_url:{url}})),...(x.content?[{type:'text',text:x.content}]:[])]:x.content;
+ const body={stream:true,stream_options:{include_usage:true},max_tokens:32768,reasoning_effort:UI.eff.value,messages:chat.filter(x=>x.role==='user'||x.content).map(x=>({role:x.role,content:parts(x),...(x.role==='assistant'&&x.think?{reasoning_content:x.think}:{})}))};
+ chat.push(m);show();keep();
+ let drawn=0,later=null;const here=()=>msgs===chat; // false once a new chat has begun
+ const paint=()=>{later=null;drawn=performance.now();if(!here())return;const l=UI.log,end=l.scrollHeight-l.scrollTop-l.clientHeight<60;UI.bub[UI.bub.length-1].up();if(end)l.scrollTop=1e9;info()};
+ const soon=()=>{later=later||setTimeout(paint,Math.max(0,100-(performance.now()-drawn)))},beat=setInterval(info,500);
+ try{
+  const r=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:stop.signal});
+  if(!r.ok){const j=await r.json().catch(()=>({}));throw Error((j.error&&j.error.message)||'Error '+r.status)}
+  const rd=r.body.getReader(),dec=new TextDecoder();let buf='',done=false;
+  while(!done){const q=await rd.read();if(q.done)break;buf+=dec.decode(q.value,{stream:true});const ls=buf.split('\n');buf=ls.pop();
+   for(const l of ls){if(!l.startsWith('data:'))continue;const d=l.slice(5).trim();if(d==='[DONE]'){done=true;break}
+    const j=JSON.parse(d);if(j.error)throw Error(j.error.message||'The engine reported an error');
+    const h=(j.choices||[])[0]||{},x=h.delta||{},t=j.timings,u=j.usage;if((x.reasoning_content||x.content)&&s.first==null)s.first=(performance.now()-t0)/1000;m.think+=x.reasoning_content||'';m.content+=x.content||'';if(h.finish_reason)s.end=h.finish_reason;
+    if(u){s.prompt=u.prompt_tokens;s.wrote=u.completion_tokens;s.cached=(u.prompt_tokens_details||{}).cached_tokens}if(t&&t.predicted_n>5)s.speed=t.predicted_per_second}
+   soon()}
+  if(!s.end)throw Error('The answer broke off.')}
+ catch(x){if(stop.signal.aborted)s.end='stopped';else{m.error=x instanceof TypeError?'RedChonk does not answer.':x.message;s.end='failed'}}
+ clearInterval(beat);clearTimeout(later);if(run===mine)run=null;if(here()){paint();keep()}}
+
+addEventListener('hashchange',draw);document.addEventListener('visibilitychange',tick);setInterval(()=>{if(run)info()},1000);draw();tick();
+</script></body></html>

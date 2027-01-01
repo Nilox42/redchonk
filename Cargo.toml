@@ -1,0 +1,17 @@
+[package]
+name = "redchonk"
+version = "0.11.0"
+edition = "2021"
+description = "An inference engine for NemoChonk Nano 95B A7B on one or two Radeon RX 7900 XTX, with the experts that do not fit in RAM"
+license-file = "LICENSE"
+build = "build.rs"
+
+# No dependencies, on purpose: the HIP runtime is loaded at run time, everything else is in src/.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
