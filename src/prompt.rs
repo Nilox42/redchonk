@@ -124,7 +124,7 @@ fn said(tk: &Tokenizer, ids: &[u32]) -> (String, String, Vec<(String, String)>) 
     let (mut a, mut out) = (Answer::new(&Start::Text, vec![], false, vec![]), vec![]);
     for &t in ids.iter().chain([&tok::EOS]) { if !a.token(t, tk.bytes(t), tk.is_special(t), &mut out) { break; } }
     let (mut think, mut text, mut calls) = (String::new(), String::new(), vec![]);
-    for p in out { match p { Piece::Think(t) => think += &t, Piece::Text(t) => text += &t, Piece::Call { name, args } => calls.push((name, args)) } }
+    for p in out { match p { Piece::Think(t) => think += &t, Piece::Text(t) => text += &t, Piece::Begin(_) | Piece::More(_) => {} Piece::Call { name, args } => calls.push((name, args)) } }
     (think, text, calls)
 }
 
@@ -359,19 +359,24 @@ pub fn build_with(body: &J, tk: &Tokenizer, memory: &Memory, look: Option<Look>,
 
 // ---------------------------------------------------------------- answers
 #[derive(Debug, PartialEq, Clone)]
-pub enum Piece { Think(String), Text(String), Call { name: String, args: String } }
+pub enum Piece { Think(String), Text(String), /// a tool call begins, with this name
+    Begin(String), /// the next part of its arguments, while the model still writes them
+    More(String), /// the call is complete: all parts together. Cut off in the middle, it never comes
+    Call { name: String, args: String } }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum Mode { Text, Think, Name, Id, Args }
 
 /// Takes the model's tokens one by one and cuts them into pieces.
-pub struct Answer { mode: Mode, bytes: Vec<u8>, held: String, name: String, args: String, stops: Vec<String>, one_call: bool, tools: Vec<String>, pub calls: usize, /// the model ended the answer itself
+pub struct Answer { mode: Mode, bytes: Vec<u8>, held: String, name: String, args: String, /// the name under which the call being written has begun
+    begun: Option<String>, /// how far its arguments have gone out
+    gone: usize, stops: Vec<String>, one_call: bool, tools: Vec<String>, pub calls: usize, /// the model ended the answer itself
     pub ended: bool }
 
 impl Answer {
     pub fn new(start: &Start, stops: Vec<String>, one_call: bool, tools: Vec<String>) -> Answer {
         let (mode, name) = match start { Start::Text => (Mode::Text, String::new()), Start::ToolName => (Mode::Name, String::new()), Start::ToolArgs(n) => (Mode::Args, n.clone()) };
-        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), stops, one_call, tools, calls: 0, ended: false }
+        Answer { mode, bytes: vec![], held: String::new(), name, args: String::new(), begun: None, gone: 0, stops, one_call, tools, calls: 0, ended: false }
     }
     /// Returns false when the answer is over.
     pub fn token(&mut self, id: u32, raw: &[u8], special: bool, out: &mut Vec<Piece>) -> bool {
@@ -386,10 +391,11 @@ impl Answer {
         if !self.rest(out) { return false; }
         match id {
             tok::EOS | tok::BOS | tok::INST => { self.end_call(out, true); self.ended = id == tok::EOS; return false; }
-            tok::THINK => self.mode = Mode::Think,
+            tok::THINK => { self.end_call(out, false); self.mode = Mode::Think; }
             tok::THINK_END => {
                 // what stood where a name belongs was a thought, see `call`
                 if self.mode == Mode::Name { let t = std::mem::take(&mut self.name); if !t.trim().is_empty() { out.push(Piece::Think(t.trim().into())); } }
+                self.end_call(out, false);
                 self.mode = Mode::Text;
             }
             tok::CALLS => {
@@ -408,7 +414,7 @@ impl Answer {
         match self.mode {
             Mode::Think => out.push(Piece::Think(s.into())),
             Mode::Name => self.name.push_str(s),
-            Mode::Args => self.args.push_str(s),
+            Mode::Args => { self.args.push_str(s); self.args_so_far(out); }
             Mode::Id => {}
             Mode::Text => {
                 self.held.push_str(s);
@@ -431,13 +437,28 @@ impl Answer {
         self.let_go(out);
         true
     }
+    /// Hands on what has come of the arguments. White space waits until something follows, for around them it is left out.
+    fn args_so_far(&mut self, out: &mut Vec<Piece>) {
+        let end = self.args.trim_end().len();
+        if end <= self.gone { return; }
+        if self.begun.is_none() {
+            let name = std::mem::take(&mut self.name);
+            let Some(name) = self.called(&name, out) else { return };
+            out.push(Piece::Begin(name.clone()));
+            (self.begun, self.gone) = (Some(name), self.args.len() - self.args.trim_start().len());
+        }
+        out.push(Piece::More(self.args[self.gone..end].into()));
+        self.gone = end;
+    }
     /// Hands out the tool call being written. `whole`: the model ended it itself.
     fn end_call(&mut self, out: &mut Vec<Piece>, whole: bool) {
         if !matches!(self.mode, Mode::Name | Mode::Id | Mode::Args) { return; }
-        let (name, args) = (std::mem::take(&mut self.name), std::mem::take(&mut self.args));
+        let (name, args, begun) = (std::mem::take(&mut self.name), std::mem::take(&mut self.args), self.begun.take());
+        self.gone = 0;
         let had_args = self.mode == Mode::Args;
         self.mode = Mode::Text;
         if !whole && J::parse(&args).is_err() { return; } // cut off in the middle
+        if let Some(name) = begun { self.calls += 1; out.push(Piece::Call { name, args: args.trim().into() }); return; }
         let name = name.trim();
         if !had_args && name.starts_with(['[', '{']) {
             // older form: a JSON list of {"name", "arguments"}
@@ -453,21 +474,25 @@ impl Answer {
         }
         match name.find('{') { Some(i) if !had_args => self.call(name[..i].trim(), &name[i..], out), _ => self.call(name, &args, out) }
     }
+    /// A call that is there at once.
     fn call(&mut self, name: &str, args: &str, out: &mut Vec<Piece>) {
-        if name.is_empty() { return; }
-        // Made to call a tool at once, the model may think aloud first, right where the name belongs: "I'll look it up.get_weather"
-        let mut name = name;
-        if !self.tools.iter().any(|t| t == name) {
-            let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
-            let found = self.tools.iter().filter(|t| name.strip_suffix(t.as_str()).is_some_and(|b| !b.ends_with(word))).max_by_key(|t| t.len());
-            if let Some(t) = found {
-                let (thought, n) = name.split_at(name.len() - t.len());
-                if !thought.trim().is_empty() { out.push(Piece::Think(thought.trim().into())); }
-                name = n;
-            }
-        }
+        let Some(name) = self.called(name, out) else { return };
+        let args = if args.trim().is_empty() { "{}" } else { args.trim() };
         self.calls += 1;
-        out.push(Piece::Call { name: name.into(), args: if args.trim().is_empty() { "{}".into() } else { args.trim().into() } });
+        out.extend([Piece::Begin(name.clone()), Piece::More(args.into()), Piece::Call { name, args: args.into() }]);
+    }
+    /// The name of a call, if it has one. Made to call a tool at once, the model may think aloud first, right where the name belongs:
+    /// "I'll look it up.get_weather"
+    fn called(&self, name: &str, out: &mut Vec<Piece>) -> Option<String> {
+        let name = name.trim();
+        if name.is_empty() { return None; }
+        if self.tools.iter().any(|t| t == name) { return Some(name.into()); }
+        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+        let found = self.tools.iter().filter(|t| name.strip_suffix(t.as_str()).is_some_and(|b| !b.ends_with(word))).max_by_key(|t| t.len());
+        let Some(t) = found else { return Some(name.into()) };
+        let thought = name[..name.len() - t.len()].trim();
+        if !thought.is_empty() { out.push(Piece::Think(thought.into())); }
+        Some(t.clone())
     }
     /// The answer stopped without an end token (length limit or cancelled).
     pub fn finish(&mut self, out: &mut Vec<Piece>) { self.rest(out); self.end_call(out, false); }
@@ -481,13 +506,54 @@ mod tests {
         for &(id, b) in toks { if !a.token(id, b, id < 1000, &mut out) { return (out, false); } }
         (out, true)
     }
+    /// The pieces without the parts of calls, which have to be the same as the calls.
+    fn whole(p: Vec<Piece>) -> Vec<Piece> {
+        let (mut out, mut open) = (vec![], None);
+        for x in p {
+            match (x, &mut open) {
+                (Piece::Begin(n), None) => open = Some((n, String::new())),
+                (Piece::More(t), Some((_, a))) => { assert!(!t.is_empty()); *a += &t; }
+                (Piece::Call { name, args }, Some(o)) => { assert_eq!((&name, &args), (&o.0, &o.1)); open = None; out.push(Piece::Call { name, args }); }
+                (x @ (Piece::Think(_) | Piece::Text(_)), None) => out.push(x),
+                (x, o) => panic!("{x:?} after {o:?}"),
+            }
+        }
+        assert_eq!(open, None);
+        out
+    }
     const T: u32 = 5000;
+    /// The arguments go out while they are written, without the white space around them, and characters stay whole.
+    #[test] fn calls_while_they_are_written() {
+        let mut a = Answer::new(&Start::Text, vec!["a".into()], false, vec![]);
+        let steps: [(u32, &[u8], &[&str]); 12] = [(tok::CALLS, b"", &[]), (T, b"ls", &[]), (tok::ARGS, b"", &[]), (T, b" \n", &[]), (T, b" {\"a\":", &["+ls", "{\"a\":"]), (T, b" ", &[]), (T, b"\"\xe2\x82", &[" \""]), (T, b"\xac", &["\u{20ac}"]),
+            (T, b"\"} ", &["\"}"]), (T, b"\n", &[]), (tok::CALLS, b"", &["=ls {\"a\": \"\u{20ac}\"}"]), (T, b"x", &[])];
+        for (i, (id, raw, want)) in steps.into_iter().enumerate() {
+            let mut out = vec![];
+            assert!(a.token(id, raw, id < 1000, &mut out));
+            let got: Vec<String> = out.into_iter().map(|p| match p { Piece::Begin(n) => "+".to_string() + &n, Piece::More(t) => t, Piece::Call { name, args } => format!("={name} {args}"), p => panic!("{p:?}") }).collect();
+            assert_eq!(got, want, "step {i}");
+        }
+    }
+    /// A call that is broken off: its parts are out, but it never becomes a call, and nothing of it gets into the next one.
+    #[test] fn broken_off_while_it_was_written() {
+        for (end, rest) in [(tok::THINK, tok::THINK_END), (tok::THINK_END, tok::THINK_END)] {
+            let mut a = Answer::new(&Start::Text, vec![], false, vec![]);
+            let (p, _) = run(&mut a, &[(tok::CALLS, b""), (T, b"w"), (tok::ARGS, b""), (T, b"{\"x\": \"unfin"), (end, b""), (rest, b""), (tok::CALLS, b""), (T, b"ls"), (tok::ARGS, b""), (T, b"{}"), (tok::EOS, b"")]);
+            assert_eq!(p[..2], [Piece::Begin("w".into()), Piece::More("{\"x\": \"unfin".into())]);
+            assert_eq!((whole(p[2..].to_vec()), a.calls), (vec![Piece::Call { name: "ls".into(), args: "{}".into() }], 1));
+        }
+        // complete by then, it counts
+        let mut a = Answer::new(&Start::ToolArgs("w".into()), vec![], false, vec![]);
+        let (mut p, _) = run(&mut a, &[(T, b"{\"x\": 1}")]);
+        a.finish(&mut p);
+        assert_eq!((whole(p), a.calls), (vec![Piece::Call { name: "w".into(), args: "{\"x\": 1}".into() }], 1));
+    }
     #[test] fn calls_and_thoughts() {
         let mut a = Answer::new(&Start::Text, vec![], false, vec![]);
         let (p, go) = run(&mut a, &[(tok::THINK, b""), (T, b"hm"), (tok::THINK_END, b""), (T, b"Ok."), (tok::CALLS, b""), (T, b"re"), (T, b"ad"), (tok::ARGS, b""), (T, b"{\"a\":"), (T, b" 1}"),
             (tok::CALLS, b""), (T, b"ls"), (tok::ARGS, b""), (tok::EOS, b"")]);
         assert!(!go);
-        assert_eq!(p, vec![Piece::Think("hm".into()), Piece::Text("Ok.".into()), Piece::Call { name: "read".into(), args: "{\"a\": 1}".into() }, Piece::Call { name: "ls".into(), args: "{}".into() }]);
+        assert_eq!(whole(p), vec![Piece::Think("hm".into()), Piece::Text("Ok.".into()), Piece::Call { name: "read".into(), args: "{\"a\": 1}".into() }, Piece::Call { name: "ls".into(), args: "{}".into() }]);
         assert_eq!(a.calls, 2);
     }
     #[test] fn split_characters() {
@@ -503,26 +569,26 @@ mod tests {
         let s: String = p.iter().map(|x| if let Piece::Text(t) = x { t.as_str() } else { "" }).collect();
         assert_eq!(s, "one ENd two ");
     }
-    #[test] fn cut_off_call_is_dropped() {
+    #[test] fn a_call_cut_off_is_none() {
         let mut a = Answer::new(&Start::ToolArgs("w".into()), vec![], false, vec![]);
         let (mut p, _) = run(&mut a, &[(T, b"{\"x\": \"unfin")]);
         a.finish(&mut p);
-        assert!(p.is_empty() && a.calls == 0);
+        assert_eq!((p, a.calls), (vec![Piece::Begin("w".into()), Piece::More("{\"x\": \"unfin".into())], 0));
     }
     #[test] fn older_call_form() {
         let mut a = Answer::new(&Start::ToolName, vec![], false, vec![]);
         let (p, _) = run(&mut a, &[(T, b"[{\"name\": \"f\", \"arguments\": {\"k\": [1, 2.50]}}]"), (tok::EOS, b"")]);
-        assert_eq!(p, vec![Piece::Call { name: "f".into(), args: "{\"k\": [1, 2.50]}".into() }]);
+        assert_eq!(whole(p), vec![Piece::Call { name: "f".into(), args: "{\"k\": [1, 2.50]}".into() }]);
     }
     #[test] fn thoughts_before_the_name() {
         let mut a = Answer::new(&Start::ToolName, vec![], false, vec!["weather".into(), "get_weather".into()]);
         let (p, _) = run(&mut a, &[(T, b"I'll call.get_weather"), (tok::ARGS, b""), (T, b"{}"), (tok::CALLS, b""), (T, b"my_weather"), (tok::ARGS, b""), (tok::EOS, b"")]);
         let call = |n: &str| Piece::Call { name: n.into(), args: "{}".into() };
-        assert_eq!(p, vec![Piece::Think("I'll call.".into()), call("get_weather"), call("my_weather")]);
+        assert_eq!(whole(p), vec![Piece::Think("I'll call.".into()), call("get_weather"), call("my_weather")]);
         // closed like a thought, with the call behind it
         let mut a = Answer::new(&Start::ToolName, vec![], false, vec!["get_weather".into()]);
         let (p, _) = run(&mut a, &[(T, b"I'll call it"), (tok::THINK_END, b""), (tok::CALLS, b""), (T, b"get_weather"), (tok::ARGS, b""), (T, b"{}"), (tok::EOS, b"")]);
-        assert_eq!(p, vec![Piece::Think("I'll call it".into()), call("get_weather")]);
+        assert_eq!(whole(p), vec![Piece::Think("I'll call it".into()), call("get_weather")]);
     }
     #[test] fn same_meaning() {
         let m = |s: &str| { let j = J::parse(s).unwrap(); let t = Turn::of(&j).unwrap(); meaning(&t.think, &t.text, t.calls()) };

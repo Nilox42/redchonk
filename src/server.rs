@@ -10,7 +10,7 @@ use crate::source::Sources;
 use crate::tok::{Tokenizer, EOS, THINK, THINK_END};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,6 +18,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_BODY: usize = 256 << 20;
 const MAX_CONNECTIONS: usize = 64;
+/// How long a connection may stay open without a request.
+const KEPT_OPEN: Duration = Duration::from_secs(120);
+/// A request has to come in one go: from its first byte on its head has this long, and its body as long again and a second more for every 100 KB.
+const AT_ONCE: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(30) };
+
+/// A connection that has been silent for so long may be closed for another one. Shorter, it is probably just sending its request.
+const SILENT: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(2) };
 
 /// What the connections know about the engine, and what has been counted since the start.
 #[derive(Default)]
@@ -31,6 +38,7 @@ struct Shared {
     album: Album,
     sources: Sources,
     connections: AtomicUsize,
+    silent: Mutex<VecDeque<(Arc<TcpStream>, Instant)>>, // those of them that are not being answered: no request yet, or not all of it. Longest first
     serial: AtomicU64,
     active: AtomicUsize, // requests
     waiting: AtomicUsize, // those of them for which no slot is free
@@ -59,6 +67,13 @@ const READING: usize = 1;
 const WRITING: usize = 2;
 const NOWHERE: usize = usize::MAX;
 impl Shared {
+    /// Closes the connection that has kept a place for nothing the longest. False: all of them are being answered, or about to be.
+    fn make_room(&self) -> bool {
+        let mut all = self.silent.lock().unwrap();
+        if all.front().is_none_or(|s| s.1.elapsed() < SILENT) { return false; }
+        let _ = all.pop_front().unwrap().0.shutdown(Shutdown::Both);
+        true
+    }
     fn ctx(&self) -> usize { self.ready.get().map_or(0, |r| r.ctx) }
     fn sees(&self) -> bool { self.ready.get().is_some_and(|r| r.sees) }
     fn places(&self) -> &[Place] { self.ready.get().map_or(&[], |r| &r.places) }
@@ -174,7 +189,7 @@ impl Teller {
     fn at(&self, f: impl FnOnce(&Place)) { if let Some(p) = self.sh.places().get(self.place.load(SeqCst)) { f(p); } }
     fn pass_on(&mut self) {
         for p in self.out.drain(..) {
-            match &p { Piece::Think(t) => self.said.0 += t, Piece::Text(t) => self.said.1 += t, Piece::Call { name, args } => self.said.2.push((name.clone(), args.clone())) }
+            match &p { Piece::Think(t) => self.said.0 += t, Piece::Text(t) => self.said.1 += t, Piece::Begin(_) | Piece::More(_) => {} Piece::Call { name, args } => self.said.2.push((name.clone(), args.clone())) }
             if self.to.send(Event::Piece(p)).is_err() { self.cancel.store(true, SeqCst); }
         }
     }
@@ -218,6 +233,14 @@ impl Listener for Teller {
 struct Count<'a>(&'a AtomicUsize);
 impl<'a> Count<'a> { fn new(c: &'a AtomicUsize) -> Count<'a> { c.fetch_add(1, SeqCst); Count(c) } }
 impl Drop for Count<'_> { fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); } }
+/// The place of a connection.
+struct Seat(Arc<Shared>);
+impl Seat { fn new(sh: &Arc<Shared>) -> Seat { sh.connections.fetch_add(1, SeqCst); Seat(sh.clone()) } }
+impl Drop for Seat { fn drop(&mut self) { self.0.connections.fetch_sub(1, SeqCst); } }
+/// As long as it lives, the connection may be closed to make room for another one.
+struct Silent<'a>(&'a Shared, &'a Arc<TcpStream>);
+impl<'a> Silent<'a> { fn new(sh: &'a Shared, s: &'a Arc<TcpStream>) -> Silent<'a> { sh.silent.lock().unwrap().push_back((s.clone(), Instant::now())); Silent(sh, s) } }
+impl Drop for Silent<'_> { fn drop(&mut self) { self.0.silent.lock().unwrap().retain(|s| !Arc::ptr_eq(&s.0, self.1)); } }
 
 pub struct Server { shared: Arc<Shared>, jobs: Receiver<Job>, /// the ports it listens on
     pub ports: Vec<u16> }
@@ -236,10 +259,13 @@ impl Server {
         for l in open {
             let (shared, tx) = (shared.clone(), tx.clone());
             std::thread::Builder::new().name("http accept".into()).spawn(move || for s in l.incoming() {
-                let Ok(s) = s else { std::thread::sleep(Duration::from_millis(50)); continue };
-                let (shared, tx) = (shared.clone(), tx.clone());
-                if shared.connections.load(SeqCst) >= MAX_CONNECTIONS { continue; } // dropping it closes it
-                let _ = std::thread::Builder::new().name("http".into()).spawn(move || { let _n = Count::new(&shared.connections); let _ = serve(s, &shared, &tx); });
+                let Ok(mut s) = s else { std::thread::sleep(Duration::from_millis(50)); continue };
+                if shared.connections.load(SeqCst) >= MAX_CONNECTIONS && !shared.make_room() {
+                    let _ = s.set_nonblocking(true).and_then(|_| reply(&mut s, None, 503, &fail("overloaded_error", "too many requests at once, try again later")));
+                    continue; // dropping it closes it
+                }
+                let (seat, tx) = (Seat::new(&shared), tx.clone());
+                let _ = std::thread::Builder::new().name("http".into()).spawn(move || { let _ = serve(s, &seat.0, &tx); });
             }).map_err(|e| e.to_string())?;
         }
         if board {
@@ -318,7 +344,26 @@ fn clock() -> String { let s = now() as u64; format!("{:02}:{:02}:{:02}Z", s / 3
 struct Request { method: String, /// without what follows a question mark
     path: String, origin: Option<String>, host: String, body: Vec<u8>, /// the connection stays open after the answer
     keep: bool }
+impl Request { fn short(&self) -> &str { self.path.strip_prefix("/v1").unwrap_or(&self.path) } }
 
+/// A connection that is read against the clock: whoever sends a byte now and then does not get more time.
+struct Timed { s: Arc<TcpStream>, until: Instant }
+impl Read for Timed {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err(std::io::ErrorKind::TimedOut.into()); }
+        self.s.set_read_timeout(Some(left))?;
+        (&*self.s).read(b)
+    }
+}
+/// Why there is no request: the connection is gone, or what came deserves an error answer, with its kind and its words.
+enum Bad { Gone(std::io::Error), Refused(u16, &'static str, String) }
+fn refused<T>(code: u16, why: &str) -> Result<T, Bad> { Err(Bad::Refused(code, "invalid_request_error", why.into())) }
+impl From<std::io::Error> for Bad {
+    fn from(e: std::io::Error) -> Bad {
+        if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) { Bad::Refused(408, "invalid_request_error", "the request took too long to arrive".into()) } else { Bad::Gone(e) }
+    }
+}
 fn line(r: &mut impl BufRead, left: &mut usize) -> std::io::Result<String> {
     let mut b = vec![];
     r.by_ref().take(*left as u64).read_until(b'\n', &mut b)?;
@@ -326,8 +371,10 @@ fn line(r: &mut impl BufRead, left: &mut usize) -> std::io::Result<String> {
     if !b.ends_with(b"\n") { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
     Ok(String::from_utf8_lossy(&b).trim_end().to_string())
 }
-/// Ok(Err(..)): a request that deserves an error answer.
-fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request, (u16, &'static str)>> {
+/// The next request, and whether its body was left unread. Who may not ask, or asks for something that needs no body, gets the answer without
+/// it: up to 256 MB would lie in RAM for nothing.
+fn read_request(r: &mut BufReader<Timed>, hosts: &[String]) -> Result<(Request, bool), Bad> {
+    r.get_mut().until = Instant::now() + AT_ONCE;
     let mut left = 64 << 10;
     let first = line(r, &mut left)?;
     let mut w = first.split(' ');
@@ -338,11 +385,11 @@ fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request,
     loop {
         let l = line(r, &mut left)?;
         if l.is_empty() { break; }
-        let Some((k, v)) = l.split_once(':') else { return Ok(Err((400, "bad header"))) };
+        let Some((k, v)) = l.split_once(':') else { return refused(400, "bad header") };
         let v = v.trim();
         match k.to_ascii_lowercase().as_str() {
-            "content-length" => match v.parse() { Ok(n) => len = n, Err(_) => return Ok(Err((400, "bad Content-Length"))) },
-            "transfer-encoding" => return Ok(Err((411, "send the body with a Content-Length"))),
+            "content-length" => match v.parse() { Ok(n) => len = n, Err(_) => return refused(400, "bad Content-Length") },
+            "transfer-encoding" => return refused(411, "send the body with a Content-Length"),
             "connection" => if v.eq_ignore_ascii_case("close") { q.keep = false; },
             "expect" => go_on = true,
             "origin" => q.origin = Some(v.into()),
@@ -350,11 +397,22 @@ fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Result<Request,
             _ => {}
         }
     }
-    if len > MAX_BODY { return Ok(Err((413, "the request is too large"))); }
-    if go_on && len > 0 { r.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?; }
+    welcome(&q.host, q.origin.as_deref(), hosts).map_err(|why| Bad::Refused(403, "forbidden", why))?;
+    if len == 0 { return Ok((q, false)); }
+    if q.method != "POST" || !matches!(q.short(), "/chat/completions" | "/responses") { q.keep = false; return Ok((q, true)); }
+    if len > MAX_BODY { return refused(413, "the request is too large"); }
+    if go_on { (&*r.get_mut().s).write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?; }
+    r.get_mut().until = Instant::now() + AT_ONCE + Duration::from_secs(len as u64 / 100_000);
     r.by_ref().take(len as u64).read_to_end(&mut q.body)?;
-    if q.body.len() < len { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
-    Ok(Ok(q))
+    if q.body.len() < len { return Err(Bad::Gone(std::io::ErrorKind::UnexpectedEof.into())); }
+    Ok((q, false))
+}
+/// Ends a connection on which more may be on its way. Closed at once, it would take the answer with it before the client has read that.
+fn farewell(s: &TcpStream, r: &mut BufReader<Timed>) -> std::io::Result<()> {
+    s.shutdown(Shutdown::Write)?;
+    r.get_mut().until = Instant::now() + Duration::from_secs(2);
+    let _ = std::io::copy(r, &mut std::io::sink());
+    Ok(())
 }
 /// A host without scheme and port, in small letters.
 fn bare(s: &str) -> String {
@@ -374,7 +432,7 @@ fn welcome(host: &str, origin: Option<&str>, hosts: &[String]) -> Result<(), Str
     let who = if !known(&h) && !address(&h) { h } else { match origin { Some(o) if !own && !known(&bare(o)) => bare(o), _ => return Ok(()) } };
     Err(format!("only programs on this PC may use this server; if '{who}' is a proxy of yours, start RedChonk with --hosts {who}"))
 }
-fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 411 => "Length Required", 413 => "Content Too Large", 503 => "Service Unavailable", _ => "Error" } }
+fn reason(code: u16) -> &'static str { match code { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 408 => "Request Timeout", 411 => "Length Required", 413 => "Content Too Large", 503 => "Service Unavailable", _ => "Error" } }
 fn cors(q: Option<&Request>) -> String {
     q.and_then(|q| q.origin.as_ref()).map_or(String::new(), |o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"))
 }
@@ -396,13 +454,20 @@ fn gone(s: &TcpStream) -> bool {
 
 fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Result<()> {
     s.set_nodelay(true)?;
-    s.set_read_timeout(Some(Duration::from_secs(120)))?;
     s.set_write_timeout(Some(Duration::from_secs(60)))?;
-    let mut r = BufReader::new(s.try_clone()?);
+    let me = Arc::new(s.try_clone()?);
+    let mut r = BufReader::new(Timed { s: me.clone(), until: Instant::now() });
     loop {
-        let rq = match read_request(&mut r)? { Ok(q) => q, Err((code, why)) => return reply(&mut s, None, code, &fail("invalid_request_error", why)) };
-        if let Err(why) = welcome(&rq.host, rq.origin.as_deref(), &sh.hosts) { return reply(&mut s, None, 403, &fail("forbidden", &why)); }
-        let path = rq.path.strip_prefix("/v1").unwrap_or(&rq.path);
+        let silent = Silent::new(sh, &me);
+        r.get_mut().until = Instant::now() + KEPT_OPEN;
+        if r.fill_buf()?.is_empty() { return Ok(()); }
+        let (rq, unread) = match read_request(&mut r, &sh.hosts) {
+            Ok(x) => x,
+            Err(Bad::Gone(e)) => return Err(e),
+            Err(Bad::Refused(code, kind, why)) => { reply(&mut s, None, code, &fail(kind, &why))?; return farewell(&s, &mut r); }
+        };
+        drop(silent);
+        let path = rq.short();
         let ctx = sh.ctx();
         match (rq.method.as_str(), path) {
             ("GET", "/") if sh.board.is_some() => reply_as(&mut s, Some(&rq), 200, board::KIND, board::PAGE)?,
@@ -437,6 +502,7 @@ fn serve(mut s: TcpStream, sh: &Arc<Shared>, jobs: &Sender<Job>) -> std::io::Res
             (_, "/health" | "/stats" | "/status" | "/metrics" | "/slots" | "/models" | "/context" | "/props" | "/chat/completions" | "/responses") => reply(&mut s, Some(&rq), 405, &fail("invalid_request_error", "wrong method"))?,
             _ => reply(&mut s, Some(&rq), 404, &fail("not_found", "not found"))?,
         }
+        if unread { return farewell(&s, &mut r); }
         if !rq.keep { return Ok(()); }
     }
 }
@@ -603,7 +669,10 @@ fn streamed(s: &mut TcpStream, rq: &Request, b: &J, ev: &mut Events, key: &str, 
             match e {
                 Event::Piece(Piece::Think(t)) => o += &chunk(&format!("{{\"reasoning_content\":{}}}", q(&t)), "null", ""),
                 Event::Piece(Piece::Text(t)) => o += &chunk(&format!("{{\"content\":{}}}", q(&t)), "null", ""),
-                Event::Piece(Piece::Call { name, args }) => { o += &chunk(&format!("{{\"tool_calls\":[{}]}}", call_json(Some(n), key, n, &name, &args)), "null", ""); n += 1; }
+                // a call in OpenAI's way: first its name, then its arguments as they are written
+                Event::Piece(Piece::Begin(name)) => { o += &chunk(&format!("{{\"tool_calls\":[{}]}}", call_json(Some(n), key, n, &name, "")), "null", ""); n += 1; }
+                Event::Piece(Piece::More(t)) => o += &chunk(&format!("{{\"tool_calls\":[{{\"index\":{},\"function\":{{\"arguments\":{}}}}}]}}", n - 1, q(&t)), "null", ""),
+                Event::Piece(Piece::Call { .. }) => {} // all of it is out
                 Event::Failed(x) => { s.write_all(format!("{o}data: {}\n\n", fail("engine_error", &x)).as_bytes())?; return Ok(Some(false)); }
                 Event::Done(r) => {
                     o += &chunk("{}", &q(r.finish), &format!(",\"timings\":{}", r.timings()));
@@ -650,6 +719,7 @@ fn whole(s: &mut TcpStream, rq: &Request, ev: &mut Events, key: &str, made: u64,
             None => return Ok(None),
             Some(Event::Piece(Piece::Think(t))) => think += &t,
             Some(Event::Piece(Piece::Text(t))) => text += &t,
+            Some(Event::Piece(Piece::Begin(_) | Piece::More(_))) => {}
             Some(Event::Piece(Piece::Call { name, args })) => calls.push(call_json(None, key, calls.len(), &name, &args)),
             Some(Event::Failed(x)) => { reply(s, Some(rq), 500, &fail("engine_error", &x))?; return Ok(Some(rq.keep)); }
             Some(Event::Done(r)) => {
@@ -755,7 +825,8 @@ mod tests {
     #[test]
     fn in_order_of_arrival() {
         let port = up(1, 2);
-        let first = send(port, "POST", "/v1/chat/completions", &question(&"x".repeat(100), ""));
+        let first = send(port, "POST", "/v1/chat/completions", &question(&"x".repeat(400), ""));
+        wait(port, "/slots", "the first one is there", |j| busy(j) == 1);
         let mut all = vec![];
         for i in 0..4 {
             all.push(send(port, "POST", "/v1/chat/completions", &question(&format!("no. {i}"), "")));
@@ -788,6 +859,85 @@ mod tests {
         wait(port, "/stats", "idle", |j| num(j, "active") == 0.0);
         assert!(num(&look(port, "/slots"), "0.next_token.0.n_decoded") == 0.0 && metric(port, "tokens_predicted_total") < 4000.0);
         assert_eq!(text(&ask(port, "ok", "").1, "choices.0.message.content"), "ok");
+    }
+
+    /// What comes back on a connection until it is closed.
+    fn hear(mut s: &TcpStream) -> String { let mut b = vec![]; let _ = s.read_to_end(&mut b); String::from_utf8(b).unwrap() }
+    fn open(port: u16, begin: &str) -> TcpStream {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.write_all(begin.as_bytes()).unwrap();
+        s
+    }
+
+    #[test]
+    fn whoever_keeps_silent_keeps_nobody_out() {
+        let port = up(1, 3);
+        let chat = send(port, "POST", "/v1/chat/completions", &question(&"x".repeat(600), ""));
+        wait(port, "/slots", "it writes", |j| num(j, "0.next_token.0.n_decoded") > 3.0);
+        std::thread::sleep(SILENT); // until those that asked have gone
+        // all places are taken, and nobody but the chat has said anything
+        let all: Vec<TcpStream> = (1..MAX_CONNECTIONS).map(|_| open(port, "")).collect();
+        std::thread::sleep(SILENT * 2);
+        assert_eq!([get(port, "/health").0, get(port, "/health").0], [200; 2]);
+        // one had to go, or two if the first question still had its place; the others may still ask, and the one being answered was left alone
+        wait_for("one is closed", || all.iter().filter(|s| gone(s)).count(), |n| (1..=2).contains(n));
+        let mut last = all.iter().rfind(|s| !gone(s)).unwrap();
+        last.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        assert!(hear(last).starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(text(&J::parse(&rest(chat).1).unwrap(), "choices.0.message.content"), "x".repeat(600));
+    }
+
+    #[test]
+    fn too_many_at_once() {
+        let port = up(1, 5);
+        let chat = || send(port, "POST", "/v1/chat/completions", &question(&"x".repeat(9000), ""));
+        let mut all: Vec<TcpStream> = (1..MAX_CONNECTIONS).map(|_| chat()).collect();
+        wait(port, "/stats", "all but one place are taken", |j| num(j, "active") == (MAX_CONNECTIONS - 1) as f64);
+        std::thread::sleep(SILENT); // until the one that asked has gone
+        all.push(chat());
+        let answer = hear(&open(port, ""));
+        assert!(answer.starts_with("HTTP/1.1 503") && answer.contains("too many requests at once"), "{answer}");
+        // whoever is being answered keeps the place; and when they leave, there is room again
+        assert!(all.iter().all(|s| !gone(s)));
+        drop(all);
+        wait_for("room again", || open(port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"), |s| hear(s).starts_with("HTTP/1.1 200"));
+    }
+    fn wait_for<T>(what: &str, get: impl Fn() -> T, f: impl Fn(&T) -> bool) { for _ in 0..1000 { if f(&get()) { return; } std::thread::sleep(Duration::from_millis(5)); } panic!("{what}: never"); }
+
+    #[test]
+    fn a_request_comes_in_one_go() {
+        let port = up(1, 0);
+        let begun = Instant::now();
+        let half = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50\r\n";
+        let (head, body) = (open(port, half), open(port, &format!("{half}\r\n{{\"messages\"")));
+        // a byte now and then does not help
+        let mut drip = open(port, half);
+        while begun.elapsed() < AT_ONCE * 5 && drip.write_all(b"X").is_ok() { std::thread::sleep(Duration::from_millis(100)); }
+        assert!(begun.elapsed() < AT_ONCE * 5);
+        for s in [head, body] { let a = hear(&s); assert!(a.starts_with("HTTP/1.1 408 Request Timeout") && a.contains("too long"), "{a}"); }
+    }
+
+    /// Nothing of the body has been sent here, so an answer shows that the server did not wait for it.
+    #[test]
+    fn refused_before_the_body_is_read() {
+        let port = up(1, 0);
+        let ask = |method: &str, path: &str, host: &str, len: usize| { let b = Instant::now(); let a = hear(&open(port, &format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nExpect: 100-continue\r\nContent-Length: {len}\r\n\r\n"))); assert!(b.elapsed() < AT_ONCE * 5); a.split(' ').nth(1).unwrap_or("").to_string() };
+        assert_eq!(ask("POST", "/v1/chat/completions", "evil.example", 1000), "403");
+        assert_eq!(ask("POST", "/v1/chat/completions", "localhost", MAX_BODY + 1), "413");
+        assert_eq!((ask("POST", "/v1/embeddings", "localhost", 1000), ask("POST", "/slots", "localhost", 1000), ask("GET", "/health", "localhost", 5)), ("404".into(), "405".into(), "200".into()));
+        // a client that sends all of it first still gets to read why
+        let all = "x".repeat(8 << 20);
+        let a = hear(&open(port, &format!("POST /v1/chat/completions HTTP/1.1\r\nHost: evil.example\r\nContent-Length: {}\r\n\r\n{all}", all.len())));
+        assert!(a.starts_with("HTTP/1.1 403") && a.contains("evil.example"), "{a}");
+        // one that waits for the word to go on gets it
+        let body = question("hi", "");
+        let mut s = open(port, &format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n", body.len()));
+        let mut b = [0; 25];
+        s.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"HTTP/1.1 100 Continue\r\n\r\n");
+        s.write_all(body.as_bytes()).unwrap();
+        assert!(hear(&s).starts_with("HTTP/1.1 200"));
     }
 
     #[test]
@@ -839,16 +989,22 @@ mod tests {
         let e = events(&b);
         let id = text(&e[0], "id");
         let key = id.strip_prefix("chatcmpl-redchonk").unwrap();
+        let (calls, e): (Vec<J>, Vec<J>) = e.into_iter().partition(|e| !at(e, "choices").arr().is_empty() && at(e, "choices.0.delta.tool_calls") != &J::Null);
         let deltas: Vec<String> = e.iter().filter(|e| !at(e, "choices").arr().is_empty()).map(|e| { assert_eq!((text(e, "id"), text(e, "object")), (id.clone(), "chat.completion.chunk".into())); at(e, "choices.0.delta").python() + " " + &at(e, "choices.0.finish_reason").python() }).collect();
         assert_eq!(deltas, [r#"{"role": "assistant", "content": ""} null"#, r#"{"reasoning_content": "h"} null"#, r#"{"content": "O"} null"#, r#"{"content": "k"} null"#,
-            &format!(r#"{{"tool_calls": [{{"index": 0, "id": "call_{key}-0", "type": "function", "function": {{"name": "ls", "arguments": "{{\"n\": 1}}"}}}}]}} null"#),
-            &format!(r#"{{"tool_calls": [{{"index": 1, "id": "call_{key}-1", "type": "function", "function": {{"name": "ls", "arguments": "{{}}"}}}}]}} null"#), r#"{} "tool_calls""#]);
+            r#"{} "tool_calls""#]);
+        let call = |e: &J| at(e, "choices.0.delta.tool_calls.0").python();
+        let begin = |i: usize| format!(r#"{{"index": {i}, "id": "call_{key}-{i}", "type": "function", "function": {{"name": "ls", "arguments": ""}}}}"#);
+        let more = |i: usize, t: &str| format!(r#"{{"index": {i}, "function": {{"arguments": {}}}}}"#, q(t));
+        assert_eq!(calls.iter().map(call).collect::<Vec<_>>(), [begin(0), more(0, "{"), more(0, "\""), more(0, "n"), more(0, "\""), more(0, ":"), more(0, " 1"), more(0, "}"), begin(1), more(1, "{}")]);
         let (n, last) = (e.len(), e.last().unwrap());
         assert_eq!((num(last, "usage.completion_tokens"), num(&e[n - 2], "timings.predicted_n"), num(&e[n - 2], "timings.draft_n"), num(&e[n - 2], "timings.draft_n_accepted")), (22.0, 22.0, 44.0, 22.0));
         // the same through the Responses API
         let body = format!("{{\"input\":{},\"stream\":true,\"tools\":[{{\"type\":\"function\",\"name\":\"ls\"}}]}}", q(answer));
         let e = events(&rest(send(port, "POST", "/v1/responses", &body)).1);
-        let kinds: Vec<String> = e.iter().map(|e| text(e, "type").trim_start_matches("response.").to_string()).collect();
+        let mut kinds: Vec<String> = e.iter().map(|e| text(e, "type").trim_start_matches("response.").to_string()).collect();
+        assert_eq!(e.iter().filter(|e| text(e, "type") == "response.function_call_arguments.delta").map(|e| text(e, "delta")).collect::<Vec<_>>().concat(), "{\"n\": 1}{}");
+        kinds.dedup_by(|a, b| a == b && a.starts_with("function_call"));
         assert_eq!(kinds, ["created", "in_progress", "output_item.added", "reasoning_summary_part.added", "reasoning_summary_text.delta", "reasoning_summary_text.done", "reasoning_summary_part.done", "output_item.done",
             "output_item.added", "content_part.added", "output_text.delta", "output_text.delta", "output_text.done", "content_part.done", "output_item.done",
             "output_item.added", "function_call_arguments.delta", "function_call_arguments.done", "output_item.done", "output_item.added", "function_call_arguments.delta", "function_call_arguments.done", "output_item.done", "completed"]);

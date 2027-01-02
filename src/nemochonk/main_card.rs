@@ -23,7 +23,7 @@ pub const KV_LAYER: usize = KV_POS * 1280;
 /// A chat's context grows by blocks of 4096 positions.
 pub const KV_BLOCK: usize = 8 * KV_LAYER;
 pub const TOPN: usize = 2048; // positions the attention looks at
-pub const CHUNK: usize = 2048; // most tokens of a prompt read at once
+pub const CHUNK: usize = 2048; // most tokens of a prompt that go through a mixer at once
 pub const TASKS: usize = 10240; // routed (token, expert) pairs whose activations are in memory at once
 pub const PER: usize = 64; // tokens of one expert per group of threads
 const ABATCH: usize = 128; // prompt tokens per batch of attention
@@ -118,15 +118,18 @@ impl Sign {
     const ALL: usize = 3 + 5 * LANES;
     fn place(self) -> usize { match self { Sign::StageIn => 0, Sign::StageOut => 1, Sign::Over => 2, Sign::Routed(l) => 3 + l, Sign::Cold(l) => 3 + LANES + l, Sign::Far(l) => 3 + 2 * LANES + l, Sign::There(l) => 3 + 3 * LANES + l, Sign::Summed(l) => 3 + 4 * LANES + l } }
 }
-pub const LIST: usize = (CHUNK * KX + EXPERTS) * 16; // bytes: no expert has more groups than tokens
+/// Bytes of the list of groups for `t` tokens: no expert has more groups than tokens.
+const fn list(t: usize) -> usize { ((t * KX + EXPERTS) * 16).next_multiple_of(4096) }
+pub const LIST: usize = list(CHUNK);
 impl Post {
-    pub fn new() -> Post {
+    /// `most`: tokens of the longest chunk.
+    pub fn new(most: usize) -> Post {
         let mut n = 0usize;
         let mut get = |bytes: usize| { let at = n; n += bytes.next_multiple_of(4096); at };
         let mut p = Post {
             base: 0, mails: get(MOE * VT * MAIL), cpu: get(MOE * VT * L * 4), cold: get(MOE * 64), far: get(MOE * VT * L * 4), far_flags: get(MOE * VT * 64), outs: get(VT * 64), trouble: get(64), ids: get(VT * 4), adjust: get(VT * PENALIZED * 8), hopes: get(VT * std::mem::size_of::<Hope>()), states: get(VT * SENT), peaks: get(2 * VT * PEAK), founds: get(VT * FOUND),
-            desks: std::array::from_fn(|_| Desk { ids: get(CHUNK * 4), route: get(CHUNK * KX * 4), wts: get(CHUNK * KX * 4), lat: get(CHUNK * L * 2), on: get(CHUNK * KX), cpu: get(CHUNK * L * 4), far: get(CHUNK * L * 4),
-                groups: [get(LIST), get(LIST)], tasks: [get(CHUNK * KX * 4), get(CHUNK * KX * 4)] }),
+            desks: std::array::from_fn(|_| Desk { ids: get(most * 4), route: get(most * KX * 4), wts: get(most * KX * 4), lat: get(most * L * 2), on: get(most * KX), cpu: get(most * L * 4), far: get(CHUNK * L * 4),
+                groups: [get(list(most)), get(LIST)], tasks: [get(most * KX * 4), get(CHUNK * KX * 4)] }),
             flags: get(Sign::ALL * 64),
         };
         p.base = hip::host_alloc(n, true) as usize;
@@ -184,9 +187,33 @@ const _: () = assert!(AGAIN * MANY * 4 <= SCORES && ABATCH * (64 + KEPT * 8 + MA
 /// The tokens of one chat in a pass: `n` of them from position `pos` on; its newest state is `ring`.
 #[derive(Clone, Copy, Debug)]
 pub struct Part { pub slot: usize, pub pos: usize, pub n: usize, pub ring: usize }
-/// A chunk on its way through the blocks: `t` tokens from position `pos` on; `b` is the next block.
-pub struct Chunk { pub lane: usize, pub slot: usize, pub pos: usize, pub t: usize, pub ring: usize, pub taps: bool, b: usize, gdp: usize }
-impl Chunk { pub fn new(lane: usize, slot: usize, pos: usize, t: usize, ring: usize, taps: bool) -> Chunk { Chunk { lane, slot, pos, t, ring, taps, b: 0, gdp: 0 } } }
+/// A chunk on its way through the blocks: `t` tokens from position `pos` on; `b` is the next block. A long one, of more than CHUNK tokens, has its `room`.
+pub struct Chunk { pub lane: usize, pub slot: usize, pub pos: usize, pub t: usize, pub ring: usize, pub taps: bool, pub room: Option<Room>, b: usize, gdp: usize }
+impl Chunk { pub fn new(lane: usize, slot: usize, pos: usize, t: usize, ring: usize, taps: bool, room: Option<Room>) -> Chunk { assert!(room.map_or(t <= CHUNK, |r| t <= r.t && !taps)); Chunk { lane, slot, pos, t, ring, taps, room, b: 0, gdp: 0 } } }
+/// VRAM for long chunks, which the experts lend while a long prompt is read: for each lane what `Lane` has; for both what goes from one block to the
+/// next, the lists, two recurrent states between the parts of a chunk, and a staging area.
+#[derive(Clone, Copy, Debug)]
+pub struct Room { at: Ptr, t: usize, lanes: usize, /// parts of the staging area
+    pub parts: usize }
+impl Room {
+    const EACH: usize = 3 * H * 4 + H * 2 + L * 2 + KX * L * 4; // bytes of a lane per token
+    fn shared(t: usize) -> usize { t * 2 * H * 2 + 2 * STATE + list(t) + t * KX * 4 + 4096 }
+    /// `t`: tokens per lane, a multiple of CHUNK.
+    pub fn bytes(t: usize, lanes: usize, staged: usize) -> usize { lanes * t * Self::EACH + Self::shared(t).next_multiple_of(4096) + staged * super::experts::SLOT }
+    pub fn new(at: Ptr, t: usize, lanes: usize, parts: usize) -> Room { Room { at, t, lanes, parts } }
+    fn lane(&self, l: usize) -> Lane { let (t, st) = (self.t, self.at + (l % self.lanes * self.t * Self::EACH) as Ptr); let us = at(st, t, 3 * H * 4); let lat = at(us, t, H * 2); Lane { st, us, lat, part: at(lat, t, L * 2), taps: 0 } }
+    fn both(&self) -> Ptr { at(self.at, self.lanes * self.t, Self::EACH) }
+    /// What a mixer gets, and the router.
+    fn reads(&self) -> (Ptr, Ptr) { (self.both(), at(self.both(), self.t, H * 2)) }
+    fn state(&self, i: usize) -> Ptr { at(at(self.both(), self.t, 2 * H * 2), i % 2, STATE) }
+    fn lists(&self) -> (Ptr, Ptr) { let g = self.state(0) + 2 * STATE as Ptr; (g, g + list(self.t) as Ptr) }
+    /// Place `i` of the staging area.
+    pub fn staged(&self, i: usize) -> Ptr { at(self.both() + Self::shared(self.t).next_multiple_of(4096) as Ptr, i, super::experts::SLOT) }
+}
+/// A part of a chunk, as much as goes through a mixer at once: `t` tokens from position `pos` on, where theirs are of everything that the chunk has, and the
+/// recurrent states before and after them.
+#[derive(Clone, Copy)]
+struct Span { t: usize, pos: usize, l: Lane, desk: Desk, xa: Ptr, xr: Ptr, from: Ptr, to: Ptr }
 
 pub struct Main {
     pub m: Model, pub s: Stream, pub post: Post, pub k: Kernels, kt: Batched,
@@ -469,7 +496,7 @@ impl Main {
     }
     /// The tokens are in the lane's desk. `seen`: what takes the place of the embeddings from some tokens of the chunk on, H values each.
     pub fn chunk_begin(&self, c: &Chunk, seen: &[(usize, &[f32])]) {
-        let (s, l) = (&self.s, &self.lanes[c.lane]);
+        let (s, l) = (&self.s, self.lane(c));
         s.launch(self.k.d_embed, (c.t as u32, 1), 96, &Embed { table: self.m.embed_dev, ids: p(self.post.desks[c.lane].ids), st: l.st, done: 0 });
         if !seen.is_empty() {
             // `part` is free until the first block; a copy could overtake the kernels before it, and the kernels the copy
@@ -479,58 +506,79 @@ impl Main {
             s.sync();
             for (i, v) in seen { s.launch(self.k.v_put, ((v.len() / H) as u32, 1), 256, &Put { x: at(l.part, *i, H * 4), st: at(l.st, *i, 3 * H * 4) }); }
         }
-        let (r1, r2) = self.next_reads(0, self.c.xa, self.c.xr);
-        self.wide(self.k.p_wide, l.st, c.t, None, r1, r2);
+        for x in self.spans(c) {
+            let (r1, r2) = self.next_reads(0, x.xa, x.xr);
+            self.wide(self.k.p_wide, x.l.st, x.t, None, r1, r2);
+        }
+    }
+    fn lane(&self, c: &Chunk) -> Lane { c.room.map_or(self.lanes[c.lane], |r| r.lane(c.lane)) }
+    /// The parts of a chunk. All but long ones have only one.
+    fn spans(&self, c: &Chunk) -> Vec<Span> {
+        let (l, d, n) = (self.lane(c), self.post.desks[c.lane], c.t.div_ceil(CHUNK));
+        let (xa, xr) = c.room.map_or((self.c.xa, self.c.xr), |r| r.reads());
+        (0..n).map(|i| {
+            let o = i * CHUNK;
+            let state = |i: usize| if i == 0 { self.state(c.slot, c.ring) } else if i == n { self.state(c.slot, c.ring + 1) } else { c.room.unwrap().state(i) };
+            Span {
+                t: CHUNK.min(c.t - o), pos: c.pos + o, xa: at(xa, o, H * 2), xr: at(xr, o, H * 2), from: state(i), to: state(i + 1),
+                l: Lane { st: at(l.st, o, 3 * H * 4), us: at(l.us, o, H * 2), lat: at(l.lat, o, L * 2), part: at(l.part, o, KX * L * 4), taps: l.taps },
+                desk: Desk { ids: d.ids + o * 4, route: d.route + o * KX * 4, wts: d.wts + o * KX * 4, lat: d.lat + o * L * 2, on: d.on + o * KX, cpu: d.cpu + o * L * 4, ..d },
+            }
+        }).collect()
     }
     /// Goes on up to the next block with experts, which is returned: its experts are chosen, their inputs on the way to RAM (the lane's Sign::Routed
     /// gets `seq`), and everything else in it is queued but `chunk_merge`. None: the end; the draft model's view is in the lane's taps.
     pub fn chunk_go(&self, c: &mut Chunk, seq: u32) -> Option<usize> {
-        let (k, s, x, l, desk, t) = (&self.k, &self.s, &self.c, &self.lanes[c.lane], &self.post.desks[c.lane], c.t);
+        let (k, s, x, spans) = (&self.k, &self.s, &self.c, self.spans(c));
         while c.b < BLOCKS {
             let (b, blk) = (c.b, &self.m.blocks[c.b]);
             c.b += 1;
-            if c.taps { self.tap(b, l.st, l.taps, t); }
+            if c.taps { let l = self.lane(c); self.tap(b, l.st, l.taps, c.t); }
             if let Ffn::Moe(q) = &blk.ffn {
-                s.launch(k.p_gate, (4, groups(t, 128)), 256, &Gate { gate: q.gate, x: x.xr, y: x.logits, t: t as i32 });
-                self.gemm(&q.down, x.xr, l.lat, t, false);
-                s.launch(k.p_route, (t as u32, 1), 32, &PRoute { logits: x.logits, bias: q.bias, ids: p(desk.route), wts: p(desk.wts) });
-                s.launch(k.d_copy, (groups(t * L * 2, 4096), 1), 256, &Copy4k { dst: p(desk.lat), src: l.lat });
+                for &Span { t, l, desk, xr, .. } in &spans {
+                    s.launch(k.p_gate, (4, groups(t, 128)), 256, &Gate { gate: q.gate, x: xr, y: x.logits, t: t as i32 });
+                    self.gemm(&q.down, xr, l.lat, t, false);
+                    s.launch(k.p_route, (t as u32, 1), 32, &PRoute { logits: x.logits, bias: q.bias, ids: p(desk.route), wts: p(desk.wts) });
+                    s.launch(k.d_copy, (groups(t * L * 2, 4096), 1), 256, &Copy4k { dst: p(desk.lat), src: l.lat });
+                }
                 s.launch(k.d_flag, (1, 1), 1, &Flag { flag: self.post.sign_at(Sign::Routed(c.lane)), v: seq });
                 s.hand_over();
             }
-            match &blk.mixer {
-                Mixer::Gdp(g) => {
-                    self.gemm(&g.proj, x.xa, x.proj, t, false);
-                    let (from, to) = (self.state(c.slot, c.ring), self.state(c.slot, c.ring + 1));
-                    let (cv, z) = ((c.gdp * CONV) as Ptr, (32 * CONV + c.gdp * SSM) as Ptr);
-                    let a = PGdp { x: x.proj, c: x.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: from + cv, conv_out: to + cv, ssm_in: from + z, ssm_out: to + z, o: x.o, t: t as i32, eps: self.m.eps, prep: x.inter };
-                    s.launch(k.p_conv, (66, groups(t, CONV_T)), 256, &a);
-                    s.launch(k.p_gdp_blocks, (24, groups(t, 16)), 64, &a);
-                    s.launch(k.p_gdp_scan, (24, 4), 128, &a);
-                    s.launch(k.p_gdp_norm, (24, t as u32), 32, &a);
-                    self.gemm(&g.out, x.o, x.um, t, false);
-                    c.gdp += 1;
+            for span in &spans {
+                let &Span { t, l, xa, xr, from, to, .. } = span;
+                match &blk.mixer {
+                    Mixer::Gdp(g) => {
+                        self.gemm(&g.proj, xa, x.proj, t, false);
+                        let (cv, z) = ((c.gdp * CONV) as Ptr, (32 * CONV + c.gdp * SSM) as Ptr);
+                        let a = PGdp { x: x.proj, c: x.conv, conv: g.conv, a: g.a, dt: g.dt, norm: g.norm, conv_in: from + cv, conv_out: to + cv, ssm_in: from + z, ssm_out: to + z, o: x.o, t: t as i32, eps: self.m.eps, prep: x.inter };
+                        s.launch(k.p_conv, (66, groups(t, CONV_T)), 256, &a);
+                        s.launch(k.p_gdp_blocks, (24, groups(t, 16)), 64, &a);
+                        s.launch(k.p_gdp_scan, (24, 4), 128, &a);
+                        s.launch(k.p_gdp_norm, (24, t as u32), 32, &a);
+                        self.gemm(&g.out, x.o, x.um, t, false);
+                    }
+                    Mixer::Attn(a) => self.attention(a, c.slot, span),
                 }
-                Mixer::Attn(a) => self.attention(a, c),
+                let (r1, r2) = self.next_reads(b + 1, xa, xr);
+                let mixed = Some((x.um, 0, &blk.awrite));
+                match &blk.ffn {
+                    Ffn::None => self.wide(k.p_wide, l.st, t, mixed, r1, r2),
+                    Ffn::Dense(up, down) => {
+                        self.wide(k.p_wide, l.st, t, mixed, Some((xr, &blk.fread)), None);
+                        self.gemm(up, xr, x.inter, t, true);
+                        self.gemm(down, x.inter, l.us, t, false);
+                        self.wide(k.p_wide, l.st, t, Some((l.us, 0, &blk.fwrite)), r1, r2);
+                    }
+                    Ffn::Moe(q) => {
+                        self.wide(k.p_wide, l.st, t, mixed, Some((xr, &blk.fread)), None);
+                        self.gemm(&q.s1, xr, x.inter, t, true);
+                        self.gemm(&q.s2, x.inter, l.us, t, false);
+                        s.hand_over();
+                    }
+                }
             }
-            let (r1, r2) = self.next_reads(b + 1, x.xa, x.xr);
-            let mixed = Some((x.um, 0, &blk.awrite));
-            match &blk.ffn {
-                Ffn::None => self.wide(k.p_wide, l.st, t, mixed, r1, r2),
-                Ffn::Dense(up, down) => {
-                    self.wide(k.p_wide, l.st, t, mixed, Some((x.xr, &blk.fread)), None);
-                    self.gemm(up, x.xr, x.inter, t, true);
-                    self.gemm(down, x.inter, l.us, t, false);
-                    self.wide(k.p_wide, l.st, t, Some((l.us, 0, &blk.fwrite)), r1, r2);
-                }
-                Ffn::Moe(q) => {
-                    self.wide(k.p_wide, l.st, t, mixed, Some((x.xr, &blk.fread)), None);
-                    self.gemm(&q.s1, x.xr, x.inter, t, true);
-                    self.gemm(&q.s2, x.inter, l.us, t, false);
-                    s.hand_over();
-                    return Some(b);
-                }
-            }
+            if let Mixer::Gdp(_) = &blk.mixer { c.gdp += 1; }
+            if let Ffn::Moe(_) = &blk.ffn { return Some(b); }
         }
         None
     }
@@ -544,14 +592,14 @@ impl Main {
             let _ = f.write_all(unsafe { std::slice::from_raw_parts(h, n * TAP) });
         }
     }
-    fn attention(&self, a: &Attn, c: &Chunk) {
-        let (k, s, x, score, n) = (&self.k, &self.s, &self.c, self.lanes[c.lane].part, c.t);
-        self.gemm(&a.proj, x.xa, x.proj, n, false);
+    fn attention(&self, a: &Attn, slot: usize, c: &Span) {
+        let (k, s, x, score, n) = (&self.k, &self.s, &self.c, c.l.part, c.t);
+        self.gemm(&a.proj, c.xa, x.proj, n, false);
         let end = c.pos + n;
-        let base = AttnA { x: x.proj, kv: self.kv[c.slot], q: x.aq, iw: x.aiw, nw: a.kw, nb: a.kb, y: x.o, score, list: 0, dots: x.inter, part: x.inter + DOTS as Ptr, layer: a.layer as i32, pos: c.pos as i32, t: n as i32, chunk: 64, stride: end as i32, eps: 1e-6 };
+        let base = AttnA { x: x.proj, kv: self.kv[slot], q: x.aq, iw: x.aiw, nw: a.kw, nb: a.kb, y: x.o, score, list: 0, dots: x.inter, part: x.inter + DOTS as Ptr, layer: a.layer as i32, pos: c.pos as i32, t: n as i32, chunk: 64, stride: end as i32, eps: 1e-6 };
         s.launch(k.p_attn_prep, (n as u32, 1), 256, &base);
         if end > TOPN {
-            s.launch(k.p_idx_norm, (n as u32, 1), 256, &AttnA { x: x.xa, nw: a.qw, nb: a.qb_b, y: x.um, ..base }); // um is free until the output
+            s.launch(k.p_idx_norm, (n as u32, 1), 256, &AttnA { x: c.xa, nw: a.qw, nb: a.qb_b, y: x.um, ..base }); // um is free until the output
             self.gemm(&a.qb, x.um, x.iq, n, false);
         }
         // long contexts: only the scores that may count are kept, see p_scan_some; otherwise so many rows of all of them at a time as fit
@@ -592,13 +640,15 @@ impl Main {
         self.gemm(&a.out, x.o, x.um, n, false);
     }
     /// The lists of this card's experts, from the lane's desk.
-    pub fn chunk_lists(&self, lane: usize, groups_: usize, tasks: usize) {
-        let desk = &self.post.desks[lane];
-        for (dst, src, n) in [(self.c.groups, desk.groups[0], groups_ * 16), (self.c.tasks, desk.tasks[0], tasks * 4)] { self.s.launch(self.k.d_copy, (groups(n, 4096), 1), 256, &Copy4k { dst, src: p(src) }); }
+    pub fn chunk_lists(&self, c: &Chunk, groups_: usize, tasks: usize) {
+        let (desk, to) = (&self.post.desks[c.lane], self.lists(c));
+        for (dst, src, n) in [(to.0, desk.groups[0], groups_ * 16), (to.1, desk.tasks[0], tasks * 4)] { self.s.launch(self.k.d_copy, (groups(n, 4096), 1), 256, &Copy4k { dst, src: p(src) }); }
     }
+    fn lists(&self, c: &Chunk) -> (Ptr, Ptr) { c.room.map_or((self.c.groups, self.c.tasks), |r| r.lists()) }
     /// Computes the groups `g` of the list, whose tasks begin at `t0`.
-    pub fn chunk_experts(&self, lane: usize, g: std::ops::Range<usize>, t0: usize) {
-        let a = ExpertA { groups: at(self.c.groups, g.start, 16), tasks: at(self.c.tasks, t0, 4), lat: self.lanes[lane].lat, inter: self.c.inter, part: self.lanes[lane].part };
+    pub fn chunk_experts(&self, c: &Chunk, g: std::ops::Range<usize>, t0: usize) {
+        let (l, list) = (self.lane(c), self.lists(c));
+        let a = ExpertA { groups: at(list.0, g.start, 16), tasks: at(list.1, t0, 4), lat: l.lat, inter: self.c.inter, part: l.part };
         self.s.launch(self.k.p_expert1, (16, g.len() as u32), 128, &a);
         self.s.launch(self.k.p_expert2, (3, g.len() as u32), 128, &a);
     }
@@ -607,12 +657,14 @@ impl Main {
     pub fn signal(&self, sign: Sign, seq: u32) { self.s.launch(self.k.d_flag, (1, 1), 1, &Flag { flag: self.post.sign_at(sign), v: seq }); }
     /// The end of block `b`: all its experts are summed, after `wait` for those that others computed.
     pub fn chunk_merge(&self, c: &Chunk, b: usize) {
-        let (k, x, l, desk, t) = (&self.k, &self.c, &self.lanes[c.lane], &self.post.desks[c.lane], c.t);
+        let (k, x) = (&self.k, &self.c);
         let Ffn::Moe(q) = &self.m.blocks[b].ffn else { unreachable!() };
-        self.s.launch(k.p_merge, (t as u32, 1), 256, &PMerge { wts: p(desk.wts), on: p(desk.on), part: l.part, cpu: p(desk.cpu), helper: p(desk.far), norm: q.norm, out: l.lat, eps: self.m.eps });
-        self.gemm(&q.up, l.lat, x.uu, t, false);
-        let (r1, r2) = self.next_reads(b + 1, x.xa, x.xr);
-        self.wide(k.p_wide, l.st, t, Some((l.us, x.uu, &self.m.blocks[b].fwrite)), r1, r2);
+        for Span { t, l, desk, xa, xr, .. } in self.spans(c) {
+            self.s.launch(k.p_merge, (t as u32, 1), 256, &PMerge { wts: p(desk.wts), on: p(desk.on), part: l.part, cpu: p(desk.cpu), helper: p(desk.far), norm: q.norm, out: l.lat, eps: self.m.eps });
+            self.gemm(&q.up, l.lat, x.uu, t, false);
+            let (r1, r2) = self.next_reads(b + 1, xa, xr);
+            self.wide(k.p_wide, l.st, t, Some((l.us, x.uu, &self.m.blocks[b].fwrite)), r1, r2);
+        }
     }
     /// After a chunk, for checks: the scores after its token `i`, while its lane has not begun another, as a pass would calculate them from the same residual streams.
     pub fn chunk_scores(&self, lane: usize, i: usize) -> Vec<f32> {
@@ -621,6 +673,26 @@ impl Main {
         let mut v = vec![0f32; VOCAB];
         self.words.read(&self.s, 0, 0, &mut v);
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Nothing in the memory of long chunks lies on anything else, and all of it is in the room.
+    #[test] fn room_for_long_chunks() {
+        for (t, lanes, staged) in [(2 * CHUNK, 2, 48), (8192, 2, 96), (16384, 1, 192)] {
+            let r = Room::new(1 << 20, t, lanes, staged / 12);
+            let mut all = vec![];
+            for l in 0..lanes { let x = r.lane(l); all.extend([(x.st, t * 3 * H * 4), (x.us, t * H * 2), (x.lat, t * L * 2), (x.part, t * KX * L * 4)]); }
+            all.extend([(r.reads().0, t * H * 2), (r.reads().1, t * H * 2), (r.state(0), STATE), (r.state(1), STATE), (r.lists().0, list(t)), (r.lists().1, t * KX * 4 + 4096)]);
+            all.extend((0..staged).map(|i| (r.staged(i), super::super::experts::SLOT)));
+            assert_eq!(all[0].0, 1 << 20);
+            for w in all.windows(2) { assert!(w[0].0 + w[0].1 as Ptr <= w[1].0, "{w:?}"); }
+            assert!(all.iter().all(|x| x.0 % 256 == 0));
+            let end = all.last().unwrap();
+            assert_eq!(end.0 + end.1 as Ptr, (1 << 20) + Room::bytes(t, lanes, staged) as Ptr);
+        }
     }
 }
 

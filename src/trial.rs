@@ -341,6 +341,18 @@ fn checks(e: &mut RedChonk, mut t: What) -> Result<(), String> {
             let good = bits(&whole, &e.chunk_rows(p + n, from, first)) && two == state(&e);
             say(good, format!("two chunks at once like one after the other: {}", if good { "the same bits" } else { "other scores or another state" }));
         }
+        if e.long.t > 0 && text.len() >= 2 * CHUNK + KV_POS + QUESTION {
+            // read in long chunks up to now; the same in short ones
+            let state = |e: &RedChonk| e.take(e.main.state(0, e.chats[0].ring), STATE).bytes;
+            let (long, lent) = (state(&e), e.totals.lent);
+            let how = std::mem::replace(&mut e.long.t, 0);
+            e.teach(0, &text, 0)?;
+            let short = e.totals.lent - lent;
+            let good = bits(&whole, &e.chunk_rows(p + n, from, first)) && long == state(&e);
+            e.long.t = how;
+            e.teach(0, &text, 0)?;
+            say(good && long == state(&e), format!("chunks of {how} tokens like those of {CHUNK}: {}, {} experts copied instead of {short}", if good { "the same bits" } else { "other scores or another state" }, e.totals.lent - lent - short));
+        }
         // Who reads the prompt: the experts that are only in RAM go to the processor, or all of them to the main card. The start measures who is
         // quicker, and experts move, so a server reads the same prompt now this way, now that way. What comes after it, one token at a time:
         let costs = e.costs;
@@ -583,7 +595,15 @@ pub fn lab(t: Trial) -> Result<(), String> {
                 continue;
             }
             Some("fault") => { e.spoil = Some(num(1)?.max(1)); continue; }
+            Some("rest") => { std::thread::sleep(Duration::from_secs(num(1)? as u64)); continue; }
             Some("lanes") => { e.most_lanes = num(1)?.clamp(1, LANES); println!("{line}"); continue; }
+            // chunks of so many tokens in so many lanes, with so many parts of the staging area; 0: as with two cards
+            Some("long") => {
+                e.settle();
+                e.long = Long { t: (num(1)? / CHUNK * CHUNK).min(e.cpu_lat.len() / L), lanes: num(2).unwrap_or(2).clamp(1, LANES), parts: num(3).unwrap_or(PARTS).max(PARTS) };
+                println!("{line}: {} tokens in {} lanes; {} of {} slots", e.long.t, e.long.lanes, if e.long.t > 0 { e.long.slots() } else { 0 }, e.middle.len());
+                continue;
+            }
             Some("sort") => {
                 // everybody out, then the busiest ones in, where contexts come last: at the edge the next long text would push out just those
                 e.settle();
@@ -648,7 +668,7 @@ pub fn lab(t: Trial) -> Result<(), String> {
         e.settle();
         e.main.s.sync();
         scope::watch(watch.is_some());
-        let (t0, passes, jobs, energy) = (Instant::now(), e.stats.passes, e.crew.pool.jobs(), joules());
+        let (t0, passes, jobs, energy, lent) = (Instant::now(), e.stats.passes, e.crew.pool.jobs(), joules(), e.totals.lent);
         let got: Vec<Got> = texts.iter().map(|(i, x, keep, max)| { if *keep == 0 { e.clear(*i); } e.job(*i, x, *keep, *max, sp) }).collect();
         e.all_done()?;
         let all = ms(t0);
@@ -658,7 +678,7 @@ pub fn lab(t: Trial) -> Result<(), String> {
         let (guesses, right) = got.iter().filter_map(|g| g.lock().unwrap().1.as_ref().map(|x| (x.stats.guesses, x.stats.right))).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         let mark = got.iter().flat_map(|g| g.lock().unwrap().0.clone()).fold(0xCBF2_9CE4_8422_2325u64, |h, x| (h ^ x as u64).wrapping_mul(0x100_0000_01B3)) as u32;
         let bits = if kind == "read" || kind == "both" { e.main.s.sync(); let k = e.take(e.main.state(0, e.chats[0].ring), STATE); let c = e.main.chunk_scores(e.last, 0); format!(", state {:08x}, scores {:08x}", k.sums.iter().fold(0, |h, x| (h ^ x).wrapping_mul(0x100_0000_01B3)) as u32, c.iter().fold(0u64, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x100_0000_01B3)) as u32) } else { String::new() };
-        println!("{line}: {all:.1} ms{}{}{bits}", if kind == "read" || kind == "both" { format!(", read {:.0} tok/s", a as f64 / all * 1e3) } else { String::new() },
+        println!("{line}: {all:.1} ms{}{}{bits}", if kind == "read" || kind == "both" { format!(", read {:.0} tok/s, {} experts copied for it", a as f64 / all * 1e3, e.totals.lent - lent) } else { String::new() },
             if written > 0 { format!(", wrote {written} in {} passes, {:.1} tok/s, {:.2} ms per pass, {right} of {guesses} guesses right, text {mark:08x}, {} jobs and {watts:.0} W on the processor", e.stats.passes - passes, written as f64 / all * 1e3, all / (e.stats.passes - passes) as f64, e.crew.pool.jobs() - jobs) } else { String::new() });
         if let Some(f) = watch.take() {
             e.main.s.sync();

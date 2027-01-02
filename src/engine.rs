@@ -56,12 +56,29 @@ const WAITING: usize = 2 << 30; // bytes in RAM that the SSD has not taken yet, 
 const CLOSING: Duration = Duration::from_secs(75); // for saving at the end: systemd waits for 120 s
 const MARKS: usize = 12; // recurrent states kept per chat to go back to
 const QUESTION: usize = 64; // tokens at the end of a prompt that are the first to be others the next time
+const LONGEST: usize = 16384; // tokens of a long chunk, at most
 const SAVING: usize = 4096; // tokens that a state near a prompt's end must save from being read again: fewer are not worth 32 MB of RAM
 const CPU_TASKS: usize = 16384; // routed pairs the processor may take in one layer of a chunk
 const PATIENCE: f64 = 5.0; // seconds: longer than any wait inside a kernel
 const SPARE: usize = 3 << 30; // bytes of RAM that conversations set aside leave to others
 const GLANCE: f64 = 12.0; // milliseconds of work on a picture between two passes of the other chat
 const SURE: f32 = 0.8; // earlier text that is right so often is asked before the draft model
+
+/// How one card reads a long prompt that it has for itself: chunks of `t` tokens (0: like all others) in so many lanes, and the parts of their staging area.
+/// Most of the time goes into bringing experts from RAM, and a chunk four times as long needs far less than four times as many.
+#[derive(Clone, Copy, Debug)]
+struct Long { t: usize, lanes: usize, parts: usize }
+impl Long {
+    const USUAL: Long = Long { t: LONGEST, lanes: 1, parts: 16 };
+    /// Expert slots that it takes.
+    fn slots(&self) -> usize { Room::bytes(self.t, self.lanes, self.parts * STAGE).div_ceil(SLOT) }
+    /// Where: in the middle of what no context can ever reach. None: that is not enough, or it is not wanted.
+    fn place(&self, middle: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        let n = self.slots();
+        let at = (middle.start + middle.end).saturating_sub(n) / 2;
+        (self.t > 0 && middle.len() >= n + FEWEST / 2).then_some(at..at + n)
+    }
+}
 
 // ---------------------------------------------------------------- which experts are where
 const FREE: i32 = -1; // in Cache::slots: nobody
@@ -204,6 +221,8 @@ pub struct RedChonk {
     desk: *mut u8, /// chunks between two blocks, and those that are queued to their end, the oldest first
     lanes: [Option<Reading>; LANES], ending: VecDeque<Reading>, /// the lane of the chunk that ended last
     last: usize,
+    /// how long chunks are read; their memory while there are any; the slots that no context can ever reach
+    long: Long, room: Option<Room>, middle: std::ops::Range<usize>,
     /// the picture that is being read, for which chat; the slots it takes from the experts, and where they always begin
     eyes: Option<Eyes>, sight: Option<(usize, Sight)>, hole: std::ops::Range<usize>, eyes_at: usize, /// what is queued for it, twice
     glances: [Event; 2],
@@ -269,7 +288,9 @@ impl RedChonk {
         let t0 = Instant::now();
         let model = Model::load(file, opt.threads)?;
         let ctx = opt.ctx.min(model.ctx);
-        let post = Post::new();
+        // only one card alone reads long chunks: with two, little has to come from RAM
+        let longest = if hip::helped() || opt.chunk < CHUNK { CHUNK } else { LONGEST };
+        let post = Post::new(longest);
         let mut main = Main::new(model, post, opt.slots, ctx, STAGE * PARTS)?;
         let head = main.m.head;
         let eyes = opt.eyes.as_deref().and_then(|f| Eyes::usable(f).and_then(|g| Eyes::load(g, opt.threads)).map_err(|x| eprintln!("  no pictures: {x}")).ok());
@@ -297,6 +318,8 @@ impl RedChonk {
         let (lo, hi, most) = (if scattered { full.div_ceil(SLOT) } else if opt.slots > 1 { (full / 2).div_ceil(SLOT) } else { 0 }, if scattered { n } else { (main.arena_len - full / opt.slots) / SLOT }, Eyes::most().div_ceil(SLOT));
         let eyes = eyes.filter(|_| { let fits = hi - lo >= most + FEWEST / 2; if !fits { eprintln!("  no pictures: with --ctx {ctx} and --slots {} there is no room for them on the main card", opt.slots); } fits });
         let eyes_at = (lo + hi).saturating_sub(most) / 2;
+        let (middle, how) = (lo..hi.max(lo), if longest > CHUNK { Long::USUAL } else { Long { t: 0, ..Long::USUAL } });
+        let lent = how.place(&middle).unwrap_or(0..0);
         let cache = Cache { table: (0..ALL).map(|e| match main.m.store.home(e) { Home::Ram(_) => -1, Home::Helper(s) => -2 - s as i32 }).collect(), slots: vec![FREE; n], heat: vec![0.0; ALL], long };
         let (main, helper) = (Arc::new(main), helper.map(Arc::new));
         let crew = Crew::new(main.clone(), helper.clone(), file, opt.threads);
@@ -304,14 +327,15 @@ impl RedChonk {
         if let Some(d) = &disk { let (n, b) = d.holds(); eprintln!("  {n} conversations on the SSD, {:.1} GiB", gib(b)); }
         let mut e = RedChonk {
             disk, saving: None, savers: 0, main, helper, drafter, crew, cache, swap: None, swap_ev: Event::new(), chats: (0..opt.slots).map(|_| Chat::default()).collect(), rooms: scattered.then(|| Rooms::new(opt.slots, full / KV_BLOCK)), parked: vec![], desk: hip::try_host_alloc(2 * PIECE, false)?, turn: 0, lanes: [const { None }; LANES], ending: VecDeque::new(), last: 0,
-            eyes, sight: None, hole: 0..0, eyes_at, glances: [Event::new(), Event::new()], opt: Options { ctx, ..opt }, usual: 0..VOCAB as u32, clock: 0, step: 0, far: 0, seq: 0, staged: 0, pace: std::array::from_fn(|t| 7.4 + 0.6 * t as f32), record: std::env::var_os("REDCHONK_RECORD").map(|f| std::fs::File::create(f).map(|f| std::io::BufWriter::with_capacity(8 << 20, f))).transpose().map_err(|e| format!("REDCHONK_RECORD: {e}"))?, trust: [std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)); 3],
-            costs: (0.0, 0.0, 0.0), cpu_part: vec![0.0; CPU_TASKS * L], cpu_lat: vec![0.0; CHUNK * L], stats: Stats::default(), totals: Totals::default(), faults: 0, dead: None, unsaved: 0, spoil: None, still: false, plain: false, most_lanes: LANES, keep_room: false, shown: vec![], timed: std::env::var_os("REDCHONK_TIMES").map(|_| vec![]),
+            long: how, room: None, middle, eyes, sight: None, hole: 0..0, eyes_at, glances: [Event::new(), Event::new()], opt: Options { ctx, ..opt }, usual: 0..VOCAB as u32, clock: 0, step: 0, far: 0, seq: 0, staged: 0, pace: std::array::from_fn(|t| 7.4 + 0.6 * t as f32), record: std::env::var_os("REDCHONK_RECORD").map(|f| std::fs::File::create(f).map(|f| std::io::BufWriter::with_capacity(8 << 20, f))).transpose().map_err(|e| format!("REDCHONK_RECORD: {e}"))?, trust: [std::array::from_fn(|_| std::array::from_fn(|b| 0.1 + 0.08 * b as f32)); 3],
+            costs: (0.0, 0.0, 0.0), cpu_part: vec![0.0; CPU_TASKS * L], cpu_lat: vec![0.0; longest * L], stats: Stats::default(), totals: Totals::default(), faults: 0, dead: None, unsaved: 0, spoil: None, still: false, plain: false, most_lanes: LANES, keep_room: false, shown: vec![], timed: std::env::var_os("REDCHONK_TIMES").map(|_| vec![]),
         };
         let in_ram: Vec<usize> = (0..ALL).filter(|&x| e.main.m.store.in_ram(x)).collect();
         e.crew.pool.run(in_ram.len(), &|j| check_expert(&e.main, file, in_ram[j]));
         // the first experts of all on the main card, in slots where contexts come last: near the middle, or at the top
         let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by_key(|&s| if scattered { n - s } else { s.abs_diff(n / 2) });
+        // and not where long chunks will lie: whoever is there has to leave for each of them
+        order.sort_by_key(|&s| if lent.contains(&s) { n * 3 / 8 } else if scattered { n - s } else { s.abs_diff(n / 2) });
         let list: Vec<(usize, usize)> = best.iter().copied().filter(|&x| e.cache.table[x] == -1).zip(order).collect();
         e.fill(&list)?;
         e.main.push_table(&e.cache.table);
@@ -695,7 +719,7 @@ impl RedChonk {
     // ------------------------------------------------------------ pictures
     /// The next picture that has to be read before the next chunk of a chat's prompt.
     fn unseen(&self, chat: usize) -> Option<Arc<Picture>> {
-        let (pos, t) = self.next_chunk(chat);
+        let (pos, t, _) = self.next_chunk(chat);
         self.chats[chat].job.as_ref()?.pictures.iter().find(|(at, p)| *at < pos + t && at + p.tokens() > pos && p.seen().is_none()).map(|x| x.1.clone())
     }
     /// Begins to read a picture for a chat. Experts give way for as long as that takes.
@@ -730,7 +754,7 @@ impl RedChonk {
         }
         Ok(())
     }
-    /// A picture is read, or nobody wants it any more: the experts get their room back.
+    /// A picture or the long chunks are read, or nobody wants them any more: the experts get their room back.
     fn close(&mut self) {
         self.settle();
         self.hole = 0..0;
@@ -743,16 +767,32 @@ impl RedChonk {
     fn reading(&self) -> bool { !self.ending.is_empty() || self.lanes.iter().any(|l| l.is_some()) }
     /// How far a chat is or will be read once these are over.
     fn ahead(&self, chat: usize) -> usize { self.under_way(chat).map(|r| r.c.pos + r.c.t).max().unwrap_or(self.chats[chat].tokens.len()) }
-    /// Where the next chunk of a chat's prompt begins, and how many tokens it has.
-    fn next_chunk(&self, chat: usize) -> (usize, usize) {
+    /// Where the next chunk of a chat's prompt begins, how many tokens it has, and whether it is a long one.
+    fn next_chunk(&self, chat: usize) -> (usize, usize, bool) {
         let (pos, j) = (self.ahead(chat), self.chats[chat].job.as_ref().unwrap());
         // a chunk also ends where a mark is wanted
         let split = j.splits.iter().copied().filter(|&s| s >= pos + 256 && s < j.want).min().unwrap_or(j.want);
-        (pos, (split - pos).min(self.opt.chunk))
+        // Nobody else should have to wait for a long one. The end of a prompt is read as always: the draft model looks at its last tokens, and there
+        // are states to go back to.
+        let alone = self.sight.is_none() && self.chats.iter().filter(|c| c.job.is_some()).count() == 1;
+        let whole = split.min(j.want.saturating_sub(KV_POS + QUESTION)).saturating_sub(pos) / CHUNK * CHUNK;
+        if alone && self.long.t > 0 && whole >= 2 * CHUNK { return (pos, whole.min(self.long.t), true); }
+        (pos, (split - pos).min(self.opt.chunk), false)
+    }
+    fn long_ones(&self) -> usize { self.lanes.iter().flatten().filter(|r| r.c.room.is_some()).count() }
+    /// The experts lend the memory for long chunks.
+    fn open_room(&mut self) {
+        let Some(hole) = self.long.place(&self.middle) else { self.long.t = 0; return };
+        self.settle();
+        self.hole = hole;
+        self.make_room();
+        self.main.s.sync(); // what is queued may still read those who leave, and the thread that fills the staging area does not wait for it
+        self.room = Some(Room::new(self.slot(self.hole.start), self.long.t, self.long.lanes, self.long.parts));
     }
     /// Starts the next chunk in a free lane; its pictures have been read.
     fn chunk(&mut self, lane: usize, chat: usize) {
-        let (pos, t) = self.next_chunk(chat);
+        if self.next_chunk(chat).2 && self.room.is_none() { self.open_room(); } // without room `next_chunk` is another one
+        let (pos, t, long) = self.next_chunk(chat);
         self.fit(chat, pos + t);
         let j = self.chats[chat].job.as_ref().unwrap();
         let taps = self.drafter.is_some() && j.want < pos + t + KV_POS;
@@ -763,7 +803,7 @@ impl RedChonk {
             (from - pos, &p.seen().expect("read before the prompt")[(from - at) * H..(to - at) * H])
         }).collect();
         let ring = (self.chats[chat].ring + self.under_way(chat).count()) % RING;
-        let mut c = Chunk::new(lane, chat, pos, t, ring, taps);
+        let mut c = Chunk::new(lane, chat, pos, t, ring, taps, self.room.filter(|_| long));
         self.main.chunk_begin(&c, &seen);
         self.seq = self.seq.wrapping_add(1);
         let b = self.main.chunk_go(&mut c, self.seq).unwrap();
@@ -813,18 +853,19 @@ impl RedChonk {
         for &e in &here { w.add(of(e), self.slot(table[e] as usize)); }
         w.close();
         let resident = w.batches.len();
+        let turns = r.c.room.map_or(PARTS, |r| r.parts);
         let mut parts = vec![]; // (experts, batches)
         for part in stream.chunks(STAGE) {
             // the parts of the staging area take turns, across blocks and lanes
             self.staged = self.staged.wrapping_add(1);
-            let (from, at) = (w.batches.len(), self.staged as usize % PARTS * STAGE);
-            let list: Vec<(usize, Ptr)> = part.iter().enumerate().map(|(j, &e)| (lay + e, main.stage + ((at + j) * SLOT) as Ptr)).collect();
+            let (from, at) = (w.batches.len(), self.staged as usize % turns * STAGE);
+            let list: Vec<(usize, Ptr)> = part.iter().enumerate().map(|(j, &e)| (lay + e, r.c.room.map_or(main.stage + ((at + j) * SLOT) as Ptr, |r| r.staged(at + j)))).collect();
             for (&e, x) in part.iter().zip(&list) { w.add(of(e), x.1); }
             w.close();
             parts.push((list, self.staged, from..w.batches.len()));
         }
-        main.chunk_lists(l, w.ng, w.nt);
-        for (g, t0) in &w.batches[..resident] { main.chunk_experts(l, g.clone(), *t0); }
+        main.chunk_lists(&r.c, w.ng, w.nt);
+        for (g, t0) in &w.batches[..resident] { main.chunk_experts(&r.c, g.clone(), *t0); }
         main.s.hand_over();
         if !far.is_empty() {
             let h = self.helper.clone().unwrap();
@@ -836,9 +877,9 @@ impl RedChonk {
         }
         for (list, n, batches) in parts {
             // a part of the staging area is free again once the card is through with the one that had it before
-            self.crew.load(Load::Stage { list, after: n.wrapping_sub(PARTS as u32), ready: n });
+            self.crew.load(Load::Stage { list, after: n.wrapping_sub(turns as u32), ready: n });
             main.wait(Sign::StageIn, n, 4);
-            for (g, t0) in &w.batches[batches] { main.chunk_experts(l, g.clone(), *t0); }
+            for (g, t0) in &w.batches[batches] { main.chunk_experts(&r.c, g.clone(), *t0); }
             main.signal(Sign::StageOut, n);
         }
         for &e in &cold { for &i in of(e) { on[i as usize] = 0; } }
@@ -1223,6 +1264,7 @@ impl RedChonk {
                 // what is queued of its chunks runs to its end, and nobody looks at it
                 for l in &mut self.lanes { if l.as_ref().is_some_and(|r| r.c.slot == i) { *l = None; } }
                 self.ending.retain(|r| r.c.slot != i);
+                if self.room.is_some() { self.main.s.sync(); }
                 if let Some((_, s)) = self.sight.as_ref().filter(|s| s.0 == i) { s.give_up(); }
                 // half a conversation was moved: it counts as nothing
                 let moving = matches!(&self.chats[i].job.as_ref().unwrap().phase, Phase::Moving(m) if m.half());
@@ -1264,9 +1306,12 @@ impl RedChonk {
             let lane = self.lanes.iter().position(|l| l.is_none()).unwrap();
             let n = self.chats.len();
             let Some(i) = (1..=n).map(|k| (self.turn + k) % n).find(|&i| phase(self, i) == Some(1) && self.ahead(i) < self.chats[i].job.as_ref().unwrap().want && (self.sight.is_none() || self.unseen(i).is_none())) else { break };
+            // as many long ones as there is room for; a picture needs the same place
+            if self.next_chunk(i).2 && self.long_ones() >= self.long.lanes || self.room.is_some() && self.unseen(i).is_some() { break; }
             self.turn = i;
             match self.unseen(i) { None => self.chunk(lane, i), Some(p) => self.look(i, p) }
         }
+        if self.room.is_some() && self.long_ones() == 0 && self.ending.iter().all(|r| r.c.room.is_none()) { self.room = None; self.close(); }
         self.glance(who.is_empty() && !self.reading())?;
         // a block of the chunk that has waited longest
         if let Some(l) = (0..LANES).filter(|&l| self.lanes[l].is_some()).max_by_key(|&l| self.seq.wrapping_sub(self.lanes[l].as_ref().unwrap().seq)) {

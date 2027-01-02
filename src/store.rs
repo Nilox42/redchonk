@@ -39,6 +39,8 @@ impl Store {
     pub fn set_sum(&self, e: usize, bytes: *const u8) { self.sums[e].store(sum(bytes, self.slot), Relaxed); }
     /// Whether `bytes` are still those the loader saw.
     pub fn same(&self, e: usize, bytes: *const u8) -> bool { self.sums[e].load(Relaxed) == sum(bytes, self.slot) }
+    /// Copies an expert out of RAM, see `copy_summed`. False: what came out is not what the loader saw.
+    pub fn copy(&self, e: usize, to: *mut u8) -> bool { self.sums[e].load(Relaxed) == unsafe { copy_summed(self.at(e), to, self.slot) } }
     /// Whether the expert's copy in RAM is.
     pub fn sound(&self, e: usize) -> bool { self.same(e, self.at(e)) }
 }
@@ -90,16 +92,40 @@ fn physical(at: usize) -> Option<u64> {
 }
 
 /// Of whole 32-byte pieces; one flipped bit always changes it.
-pub fn sum(p: *const u8, n: usize) -> u64 {
+pub fn sum(p: *const u8, n: usize) -> u64 { summed(p, n, |_, _| ()) }
+/// Copies `n` bytes to where only a card will read them, and returns the sum of what it has copied. So they are read once and not twice, and they go
+/// past the cache, where nobody needs them. `to` is aligned to 8 bytes.
+pub unsafe fn copy_summed(from: *const u8, to: *mut u8, n: usize) -> u64 {
+    assert!(to as usize % 8 == 0);
+    let s = summed(from, n, |i, v| unsafe { std::arch::x86_64::_mm_stream_si64(to.add(i) as *mut i64, v as i64) });
+    std::arch::x86_64::_mm_sfence();
+    s
+}
+#[inline(always)]
+fn summed(p: *const u8, n: usize, also: impl Fn(usize, u64)) -> u64 {
     assert!(n % 32 == 0);
     let mut a = [0x9E37_79B9_7F4A_7C15u64, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0x27D4_EB2F_1656_67C5];
-    for i in (0..n).step_by(32) { for (k, x) in a.iter_mut().enumerate() { *x = (*x ^ unsafe { (p.add(i + k * 8) as *const u64).read_unaligned() }).wrapping_mul(0x9FB2_1C65_1E98_DF25).rotate_left(29); } }
+    for i in (0..n).step_by(32) {
+        for (k, x) in a.iter_mut().enumerate() {
+            let v = unsafe { (p.add(i + k * 8) as *const u64).read_unaligned() };
+            also(i + k * 8, v);
+            *x = (*x ^ v).wrapping_mul(0x9FB2_1C65_1E98_DF25).rotate_left(29);
+        }
+    }
     a.iter().fold(0, |s, x| (s ^ x).wrapping_mul(0x9FB2_1C65_1E98_DF25).rotate_left(31))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn what_is_summed_is_what_was_copied() {
+        let from: Vec<u64> = (0..4096u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
+        let (n, mut to) = (from.len() * 8, vec![0u64; from.len() + 1]);
+        let s = unsafe { copy_summed(from.as_ptr() as _, to.as_mut_ptr() as _, n) };
+        assert_eq!((&to[..from.len()], to[from.len()], s), (&from[..], 0, sum(from.as_ptr() as _, n)));
+        to[77] ^= 1 << 40;
+        assert_ne!(sum(to.as_ptr() as _, n), s);
+    }
     #[test] fn a_bad_page_is_replaced() {
         let n = 5 * 4096;
         let at = big_host(n).unwrap();

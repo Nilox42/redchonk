@@ -16,7 +16,7 @@ def post(body, headers={}, timeout=300):
 def stream(body, came=None):
     """The whole answer; `came` collects when its parts arrived."""
     r = urllib.request.Request(B + "/v1/chat/completions", json.dumps({**body, "stream": True, "stream_options": {"include_usage": True}}).encode(), {"Content-Type": "application/json"})
-    out = {"text": "", "think": "", "calls": [], "finish": None, "usage": None, "timings": None, "done": False}
+    out = {"text": "", "think": "", "calls": [], "parts": [], "finish": None, "usage": None, "timings": None, "done": False}
     for l in urllib.request.urlopen(r, timeout=300):
         l = l.decode("utf8").strip()
         if not l: continue
@@ -27,7 +27,11 @@ def stream(body, came=None):
         out["usage"] = c.get("usage") or out["usage"]; out["timings"] = c.get("timings") or out["timings"]
         for x in c["choices"]:
             d = x["delta"]
-            out["text"] += d.get("content") or ""; out["think"] += d.get("reasoning_content") or ""; out["calls"] += d.get("tool_calls") or []
+            out["text"] += d.get("content") or ""; out["think"] += d.get("reasoning_content") or ""
+            # a call begins with its name and goes on with parts of its arguments
+            for p in d.get("tool_calls") or []:
+                if "id" in p: out["calls"].append(p)
+                else: out["calls"][p["index"]]["function"]["arguments"] += p["function"]["arguments"]; out["parts"].append(time.time())
             out["finish"] = x["finish_reason"] or out["finish"]
     return out
 u = lambda t: {"role": "user", "content": t}
@@ -82,8 +86,9 @@ if m[1]["reasoning_content"]:
     z = stream({"messages": [m[0], {**lost[1], "content": parts}] + m[2:], "tools": T, "temperature": 0, "preserve_thinking": False})
     check("thoughts in Mistral's own form are read", z["usage"]["prompt_tokens"] == n, f"{z['usage']['prompt_tokens']} tokens")
 else: print("    (the model called the tool without a thought: putting thoughts back not tested)")
-# opencode sends tool arguments back without the spaces the model wrote
+# whoever waits for a long file sees it grow; opencode sends tool arguments back without the spaces the model wrote
 w = stream({"messages": [u("Write a file poem.txt with a poem of 20 lines about rain.")], "tools": T, "temperature": 0})
+check("a call arrives while it is written", len(w["calls"]) == 1 and len(w["parts"]) > 100 and w["parts"][-1] - w["parts"][0] > 0.3, f"{len(w['parts'])} parts in {w['parts'][-1] - w['parts'][0]:.2f} s")
 back = [{**c, "function": {**c["function"], "arguments": json.dumps(json.loads(c["function"]["arguments"]), separators=(",", ":"), ensure_ascii=False)}} for c in w["calls"]]
 changed = [c["function"]["arguments"] for c in back] != [c["function"]["arguments"] for c in w["calls"]]
 s = stream({"messages": [u("Write a file poem.txt with a poem of 20 lines about rain."), {"role": "assistant", "content": w["text"], "reasoning_content": w["think"], "tool_calls": back}, {"role": "tool", "tool_call_id": w["calls"][0]["id"], "content": "Created."}], "tools": T, "temperature": 0})

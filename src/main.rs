@@ -222,7 +222,7 @@ fn chat(a: &Args) -> Result<(), String> {
         for &t in &ids { answer.token(t, tk.bytes(t), tk.is_special(t), &mut pieces); }
         answer.finish(&mut pieces);
         let (mut think, mut text) = (String::new(), String::new());
-        for p in pieces { match p { Piece::Think(t) => think += &t, Piece::Text(t) => text += &t, Piece::Call { .. } => {} } }
+        for p in pieces { match p { Piece::Think(t) => think += &t, Piece::Text(t) => text += &t, _ => {} } }
         memory.add(prompt::meaning(&think, &text, std::iter::empty()), ids);
         msgs.push(format!("{{\"role\":\"assistant\",\"content\":{},\"reasoning_content\":{}}}", json::q(&text), json::q(&think)));
     }

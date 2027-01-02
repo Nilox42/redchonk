@@ -174,13 +174,20 @@ pub fn check(main: &Main, file: &Gguf, e: usize) {
     }
 }
 
+const FEW: usize = 8;
 /// Copies experts to the main card, each checked on the way. In between it checks all of those in RAM, over and over, four per second: the
 /// processor calculates with them where they are.
 fn carry(main: &Main, file: &Gguf, orders: mpsc::Receiver<Load>) {
     hip::on(MAIN);
     let (s, ferry, ev, post, store) = (Stream::new(), Ferry::new(), Event::new(), main.post, &main.m.store);
+    // Two threads are nearly as quick as the RAM: of more, each only takes time from the processor's experts.
+    let pool = Pool::from("mover", 2, cpu::cores().len().saturating_sub(1));
     let copy = |list: &[(usize, Ptr)]| {
-        for &(e, to) in list { check(main, file, e); ferry.copy_h2d(&s, to, store.at(e), SLOT); }
+        let to: Vec<Ptr> = list.iter().map(|x| x.1).collect();
+        // what was damaged has been repaired once `check` is over
+        let fill = |i: usize, to: *mut u8| { let e = list[i].0; for _ in 0..3 { if store.copy(e, to) { return; } if store.sound(e) { eprintln!("MEMORY ERROR: expert {e} came out of RAM wrong, and right when it was read again"); } check(main, file, e); } };
+        // a few at a time change places while others write: they have time
+        ferry.copy_all(&s, &to, SLOT, (list.len() > FEW).then_some(&pool), &fill);
         s.record(ev);
         ev.wait();
     };

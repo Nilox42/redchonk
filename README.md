@@ -57,6 +57,9 @@ server had learned which experts are busy. What else is open takes graphics memo
 
 It started in 51 to 53 s and took 49.3 GiB of RAM, with the picture reader.
 
+Since 0.13.0 one card reads long prompts much faster. That was measured only on the PC of the first table so far, using one of its two cards: 37,000 tokens at 3,439 and 3,606 tokens/s, and at 1,201 and 1,382 in the way of 0.12.0
+([the details](docs/DESIGN.md#with-one-card)). Who asks something while the other conversation reads such a prompt may have to wait a few seconds for the first word.
+
 No speed comes from lower precision or left-out experts. The scores agree with those of Pyroclast, where the maths comes from ([Is it right?](docs/DESIGN.md#is-it-right)).
 
 ## What you need
@@ -181,7 +184,7 @@ To start it with the PC, put your folder and user into `deploy/redchonk.service`
 ## Server
 
 - `POST /v1/chat/completions` and `POST /v1/responses`, streamed or whole: tool calls, thoughts (`reasoning_effort`, `reasoning_budget_tokens`), answers by a
-  JSON schema (`response_format`), stop strings, penalties.
+  JSON schema (`response_format`), stop strings, penalties. Streamed, the arguments of a tool call arrive while the model writes them.
 - **Thoughts:** the model needs to see its earlier thoughts, and programs should send them back with each answer (`reasoning_content`; the other usual names work, too). If a program leaves them out, the server puts them
   back into the answers it wrote itself. They then count as part of the prompt. `"preserve_thinking": false` in a request or `--thoughts as-sent` switches that off.
 - Pictures (PNG, JPEG, WebP, GIF, BMP, TIFF) in messages of the user and in results of tools, as `data:` URLs. The server fetches no links. Whatever is longer than
@@ -190,6 +193,8 @@ To start it with the PC, put your folder and user into `deploy/redchonk.service`
 - `/metrics` also has numbers of its own, `redchonk:...`: bytes between RAM and each card, experts moved to the main card, who calculated the experts, and how many guesses
   came true by their position. They count from the start and also grow in the middle of an answer.
 - Whoever hangs up ends the answer and frees the slot.
+- 64 connections at once. If they are all taken, the one that has asked nothing for the longest time, and for more than 2 s, is closed for the next one; those being answered stay. A request has to arrive within 30 s, a long one within 30 s and
+  a second more for every 100 KB.
 - Only programs on this PC are served, and no web pages from elsewhere, unless `--bind` and `--hosts` say otherwise.
 
 ## Tests

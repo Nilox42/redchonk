@@ -1,6 +1,6 @@
 [package]
 name = "redchonk"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 description = "An inference engine for NemoChonk Nano 95B A7B on one or two Radeon RX 7900 XTX, with the experts that do not fit in RAM"
 license-file = "LICENSE"

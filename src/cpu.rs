@@ -92,8 +92,10 @@ pub fn pin(core: usize) {
 pub fn modest() { unsafe { setpriority(0, 0, 10); } }
 
 impl Pool {
-    /// `threads` workers including the caller of `run`.
-    pub fn new(threads: usize) -> Pool {
+    /// `threads` workers including the caller of `run`, each on a core of its own, the caller's being the first.
+    pub fn new(threads: usize) -> Pool { Pool::from("expert", threads, 1) }
+    /// The others are on the cores from `first` on.
+    pub fn from(name: &str, threads: usize, first: usize) -> Pool {
         fn none(_: usize) {}
         let s = Arc::new(Shared {
             next: AtomicU64::new(0), job: std::cell::UnsafeCell::new((&none as &(dyn Fn(usize) + Sync) as Job, 0)),
@@ -101,8 +103,8 @@ impl Pool {
         });
         for c in 1..threads {
             let s = s.clone();
-            std::thread::Builder::new().name(format!("expert {c}")).spawn(move || {
-                pin(c);
+            std::thread::Builder::new().name(format!("{name} {c}")).spawn(move || {
+                pin(first + c - 1);
                 let mut seen = 0u64;
                 loop {
                     let since = unsafe { _rdtsc() };

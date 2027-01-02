@@ -4,6 +4,7 @@
 // MAIN runs the dense layers, both chats' memory and the busiest experts; HELPER computes the experts that lie on it. HIP keeps a "current
 // device" per thread: `on` sets it. Memory, streams, events and modules belong to the card that was current when they were made; a
 // stream remembers its card. The cards cannot reach each other's memory (canAccessPeer = 0 here): what they share is page-locked RAM.
+use crate::cpu::Pool;
 use crate::scope;
 use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -279,6 +280,23 @@ impl Ferry {
             s.copy_h2d(dst + from as Ptr, p, n);
             if i % Self::HALF == Self::HALF - 1 { s.record(self.passed[half]); }
             self.at.set((i + 1) % (2 * Self::HALF));
+        }
+    }
+    /// The same for things of `n` bytes that go to `to`: `fill` writes each into the ring, several at a time if there is a `pool`.
+    pub fn copy_all(&self, s: &Stream, to: &[Ptr], n: usize, pool: Option<&Pool>, fill: &(dyn Fn(usize, *mut u8) + Sync)) {
+        assert!(n <= Self::PIECE);
+        let mut first = 0;
+        while first < to.len() {
+            let i = self.at.get();
+            let half = i / Self::HALF;
+            if i % Self::HALF == 0 { self.passed[half].wait(); }
+            let (m, ring) = ((Self::HALF - i % Self::HALF).min(to.len() - first), self.ring as usize + i * Self::PIECE);
+            let one = |j: usize| fill(first + j, (ring + j * Self::PIECE) as *mut u8);
+            let copy = |j: usize| s.copy_h2d(to[first + j], (ring + j * Self::PIECE) as *const u8, n);
+            match pool { Some(p) => { p.run(m, &one); (0..m).for_each(copy); } None => for j in 0..m { one(j); copy(j); } }
+            if (i + m) % Self::HALF == 0 { s.record(self.passed[half]); }
+            self.at.set((i + m) % (2 * Self::HALF));
+            first += m;
         }
     }
 }

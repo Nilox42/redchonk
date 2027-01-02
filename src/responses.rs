@@ -96,12 +96,13 @@ pub fn to_chat(b: &J) -> Result<J, String> {
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum Kind { Reasoning, Message }
+enum Kind { Reasoning, Message, Call }
 /// Turns the pieces of one answer into Responses events (when streaming) and, at the end, the response.
-pub struct Writer { pub stream: bool, key: String, made: u64, model: String, seq: usize, done: Vec<String>, open: Option<(Kind, String)>, text: String }
+pub struct Writer { pub stream: bool, key: String, made: u64, model: String, seq: usize, done: Vec<String>, open: Option<(Kind, String)>, text: String, /// of the call being written
+    name: String }
 
 impl Writer {
-    pub fn new(stream: bool, key: &str, made: u64, model: &str) -> Writer { Writer { stream, key: key.into(), made, model: model.into(), seq: 0, done: vec![], open: None, text: String::new() } }
+    pub fn new(stream: bool, key: &str, made: u64, model: &str) -> Writer { Writer { stream, key: key.into(), made, model: model.into(), seq: 0, done: vec![], open: None, text: String::new(), name: String::new() } }
     pub fn id(&self) -> String { format!("resp_{}", self.key) }
     fn event(&mut self, kind: &str, fields: &str) -> String {
         if !self.stream { return String::new(); }
@@ -113,16 +114,19 @@ impl Writer {
             self.id(), self.made, q(&self.model), self.done.join(","))
     }
     fn item_id(&self, prefix: &str) -> String { format!("{prefix}_{}_{}", self.key, self.done.len()) }
-    fn item(k: Kind, id: &str, status: &str, text: Option<&str>) -> String {
+    fn item(&self, k: Kind, id: &str, status: &str, text: Option<&str>) -> String {
         match k {
+            Kind::Call => format!("{{\"type\":\"function_call\",\"id\":\"{id}\",\"call_id\":\"call_{}_{}\",\"name\":{},\"arguments\":{},\"status\":\"{status}\"}}", self.key, self.done.len(), q(&self.name), q(text.unwrap_or(""))),
             Kind::Message => format!("{{\"type\":\"message\",\"id\":\"{id}\",\"status\":\"{status}\",\"role\":\"assistant\",\"content\":[{}]}}", text.map_or(String::new(), Self::text_part)),
             Kind::Reasoning => format!("{{\"type\":\"reasoning\",\"id\":\"{id}\",\"status\":\"{status}\",\"summary\":[{}]}}", text.map_or(String::new(), Self::summary_part)),
         }
     }
     fn text_part(t: &str) -> String { format!("{{\"type\":\"output_text\",\"text\":{},\"annotations\":[],\"logprobs\":[]}}", q(t)) }
     fn summary_part(t: &str) -> String { format!("{{\"type\":\"summary_text\",\"text\":{}}}", q(t)) }
-    /// "item_id", "output_index" and the index of the part: where a delta goes.
-    fn at(k: Kind, id: &str, index: usize) -> String { format!("\"item_id\":\"{id}\",\"output_index\":{index},\"{}\":0", if k == Kind::Message { "content_index" } else { "summary_index" }) }
+    /// "item_id", "output_index" and the index of the part, which a call does not have: where a delta goes.
+    fn at(k: Kind, id: &str, index: usize) -> String {
+        format!("\"item_id\":\"{id}\",\"output_index\":{index}{}", match k { Kind::Message => ",\"content_index\":0", Kind::Reasoning => ",\"summary_index\":0", Kind::Call => "" })
+    }
 
     pub fn start(&mut self) -> String {
         let r = self.response("in_progress", "");
@@ -130,22 +134,35 @@ impl Writer {
     }
     fn begin(&mut self, k: Kind) -> String {
         let mut o = self.close("completed");
-        let id = self.item_id(if k == Kind::Message { "msg" } else { "rs" });
-        let (n, empty) = (self.done.len(), if k == Kind::Message { Self::text_part("") } else { Self::summary_part("") });
-        o += &self.event("output_item.added", &format!("\"output_index\":{n},\"item\":{}", Self::item(k, &id, "in_progress", None)));
-        o += &self.event(if k == Kind::Message { "content_part.added" } else { "reasoning_summary_part.added" }, &format!("{},\"part\":{empty}", Self::at(k, &id, n)));
+        let id = self.item_id(match k { Kind::Message => "msg", Kind::Reasoning => "rs", Kind::Call => "fc" });
+        let n = self.done.len();
+        let item = self.item(k, &id, "in_progress", None);
+        o += &self.event("output_item.added", &format!("\"output_index\":{n},\"item\":{item}"));
+        match k {
+            Kind::Message => o += &self.event("content_part.added", &format!("{},\"part\":{}", Self::at(k, &id, n), Self::text_part(""))),
+            Kind::Reasoning => o += &self.event("reasoning_summary_part.added", &format!("{},\"part\":{}", Self::at(k, &id, n), Self::summary_part(""))),
+            Kind::Call => {}
+        }
         self.open = Some((k, id));
         o
     }
-    /// Ends the item being written, if there is one.
+    /// Ends the item being written, if there is one. A call that is still open was cut off.
     fn close(&mut self, status: &str) -> String {
+        let cut = matches!(self.open, Some((Kind::Call, _)));
+        // whoever has seen no part of it need not hear of it
+        if cut && !self.stream { (self.open, self.text) = (None, String::new()); }
+        self.end(if cut { "incomplete" } else { status })
+    }
+    fn end(&mut self, status: &str) -> String {
         let Some((k, id)) = self.open.take() else { return String::new() };
         let text = std::mem::take(&mut self.text);
-        let n = self.done.len();
-        let (channel, part, at) = match k { Kind::Message => ("output_text", Self::text_part(&text), Self::at(k, &id, n)), Kind::Reasoning => ("reasoning_summary_text", Self::summary_part(&text), Self::at(k, &id, n)) };
-        let item = Self::item(k, &id, status, Some(&text));
-        let mut o = self.event(&format!("{channel}.done"), &format!("{at},\"text\":{}", q(&text)));
-        o += &self.event(if k == Kind::Message { "content_part.done" } else { "reasoning_summary_part.done" }, &format!("{at},\"part\":{part}"));
+        let (n, item) = (self.done.len(), self.item(k, &id, status, Some(&text)));
+        let (at, all) = (Self::at(k, &id, n), q(&text));
+        let mut o = match k {
+            Kind::Message => self.event("output_text.done", &format!("{at},\"text\":{all}")) + &self.event("content_part.done", &format!("{at},\"part\":{}", Self::text_part(&text))),
+            Kind::Reasoning => self.event("reasoning_summary_text.done", &format!("{at},\"text\":{all}")) + &self.event("reasoning_summary_part.done", &format!("{at},\"part\":{}", Self::summary_part(&text))),
+            Kind::Call => { let name = q(&self.name); self.event("function_call_arguments.done", &format!("{at},\"name\":{name},\"arguments\":{all}")) }
+        };
         o += &self.event("output_item.done", &format!("\"output_index\":{n},\"item\":{item}"));
         self.done.push(item);
         o
@@ -156,19 +173,9 @@ impl Writer {
         match p {
             Piece::Think(t) => self.write(Kind::Reasoning, &t),
             Piece::Text(t) => self.write(Kind::Message, &t),
-            Piece::Call { name, args } => {
-                let mut o = self.close("completed");
-                let (id, n) = (self.item_id("fc"), self.done.len());
-                let call = format!("call_{}_{n}", self.key);
-                let item = |status: &str, a: &str| format!("{{\"type\":\"function_call\",\"id\":\"{id}\",\"call_id\":\"{call}\",\"name\":{},\"arguments\":{},\"status\":\"{status}\"}}", q(&name), q(a));
-                o += &self.event("output_item.added", &format!("\"output_index\":{n},\"item\":{}", item("in_progress", "")));
-                o += &self.event("function_call_arguments.delta", &format!("\"item_id\":\"{id}\",\"output_index\":{n},\"delta\":{}", q(&args)));
-                o += &self.event("function_call_arguments.done", &format!("\"item_id\":\"{id}\",\"output_index\":{n},\"name\":{},\"arguments\":{}", q(&name), q(&args)));
-                let done = item("completed", &args);
-                o += &self.event("output_item.done", &format!("\"output_index\":{n},\"item\":{done}"));
-                self.done.push(done);
-                o
-            }
+            Piece::Begin(name) => { let o = self.close("completed"); self.name = name; o + &self.begin(Kind::Call) }
+            Piece::More(t) => self.write(Kind::Call, &t),
+            Piece::Call { .. } => self.end("completed"),
         }
     }
     fn write(&mut self, k: Kind, t: &str) -> String {
@@ -176,8 +183,8 @@ impl Writer {
         let mut o = if self.open.as_ref().map(|x| x.0) != Some(k) { self.begin(k) } else { String::new() };
         self.text += t;
         let (id, n) = (self.open.as_ref().unwrap().1.clone(), self.done.len());
-        let more = if k == Kind::Message { ",\"logprobs\":[]" } else { "" };
-        o += &self.event(if k == Kind::Message { "output_text.delta" } else { "reasoning_summary_text.delta" }, &format!("{},\"delta\":{}{more}", Self::at(k, &id, n), q(t)));
+        let (kind, more) = match k { Kind::Message => ("output_text.delta", ",\"logprobs\":[]"), Kind::Reasoning => ("reasoning_summary_text.delta", ""), Kind::Call => ("function_call_arguments.delta", "") };
+        o += &self.event(kind, &format!("{},\"delta\":{}{more}", Self::at(k, &id, n), q(t)));
         o
     }
 
@@ -254,15 +261,18 @@ mod tests {
     #[test] fn streamed_events() {
         let mut w = Writer::new(true, "k", 7, "nemo");
         let mut o = w.start();
-        for p in [Piece::Think("hm".into()), Piece::Think(" ok".into()), Piece::Text("Hi".into()), Piece::Text("!".into()), Piece::Call { name: "f".into(), args: "{\"a\": 1}".into() }] { o += &w.piece(p); }
+        for p in [Piece::Think("hm".into()), Piece::Think(" ok".into()), Piece::Text("Hi".into()), Piece::Text("!".into()), Piece::Begin("f".into()), Piece::More("{\"a\":".into()), Piece::More(" 1}".into()), Piece::Call { name: "f".into(), args: "{\"a\": 1}".into() }] { o += &w.piece(p); }
         o += &w.finish("tool_calls", 10, 4, 6, 2);
         let e = events(&o);
         assert_eq!(types(&e), ["created", "in_progress",
             "output_item.added", "reasoning_summary_part.added", "reasoning_summary_text.delta", "reasoning_summary_text.delta", "reasoning_summary_text.done", "reasoning_summary_part.done", "output_item.done",
             "output_item.added", "content_part.added", "output_text.delta", "output_text.delta", "output_text.done", "content_part.done", "output_item.done",
-            "output_item.added", "function_call_arguments.delta", "function_call_arguments.done", "output_item.done", "completed"]);
+            "output_item.added", "function_call_arguments.delta", "function_call_arguments.delta", "function_call_arguments.done", "output_item.done", "completed"]);
         assert_eq!(e[6].get("text").unwrap().str(), Some("hm ok"));
         assert_eq!(e[13].get("text").unwrap().str(), Some("Hi!"));
+        assert_eq!(e[16].get("item").unwrap().python(), r#"{"type": "function_call", "id": "fc_k_2", "call_id": "call_k_2", "name": "f", "arguments": "", "status": "in_progress"}"#);
+        assert_eq!([17, 18].map(|i| (e[i].get("item_id").unwrap().str().unwrap(), e[i].get("delta").unwrap().str().unwrap())), [("fc_k_2", "{\"a\":"), ("fc_k_2", " 1}")]);
+        assert_eq!([e[19].get("name").unwrap(), e[19].get("arguments").unwrap()].map(|x| x.str().unwrap()), ["f", "{\"a\": 1}"]);
         let r = e.last().unwrap().get("response").unwrap();
         let out = r.get("output").unwrap().arr();
         assert_eq!(out.len(), 3);
@@ -274,6 +284,18 @@ mod tests {
             let done = e[i..].iter().find(|d| d.get("type").unwrap().str() == Some("response.output_item.done")).unwrap();
             assert_eq!(done.get("output_index"), x.get("output_index"));
             assert_eq!(done.get("item").unwrap().get("id"), x.get("item").unwrap().get("id"));
+        }
+    }
+    /// Who has seen parts of a call is told that it was cut off; who waits for the whole answer does not get half a call.
+    #[test] fn a_call_cut_off() {
+        for stream in [true, false] {
+            let mut w = Writer::new(stream, "k", 7, "nemo");
+            let mut o = w.start();
+            for p in [Piece::Begin("f".into()), Piece::More("{}".into()), Piece::Call { name: "f".into(), args: "{}".into() }, Piece::Begin("g".into()), Piece::More("{\"a".into())] { o += &w.piece(p); }
+            o += &w.finish("length", 3, 0, 5, 0);
+            let r = if stream { events(&o).last().unwrap().get("response").unwrap().clone() } else { J::parse(&o).unwrap() };
+            let got: Vec<String> = r.get("output").unwrap().arr().iter().map(|c| ["name", "arguments", "status"].map(|k| c.get(k).unwrap().str().unwrap().to_string()).join(" ")).collect();
+            assert_eq!(got, if stream { vec!["f {} completed", "g {\"a incomplete"] } else { vec!["f {} completed"] });
         }
     }
     #[test] fn whole_and_cut_off() {

@@ -95,6 +95,15 @@ chunk 3.1 MB go to the helper, in 2.15 ms, and 6.3 MB come back, in 3.9 ms.
 
 While another conversation writes, only one lane is used and the two take turns: one layer with experts of the prompt, one pass of the writer. If both read, they take turns chunk by chunk.
 
+**Experts on their way from RAM** (since 0.13.0). The program checks every expert before it goes to the card. It used to add up its checksum and then copy it into the page-locked buffer that the card reads, all on one thread. Now both happen in
+one go, word by word and past the cache (`copy_summed` in `store.rs`), and two threads share a list of more than 8 (`Ferry::copy_all`). An expert that was damaged is found afterwards, and copied again once it is repaired.
+On this PC that part alone took 624 us per expert before, and then 289 with one thread, 211 with two and 196 with three.
+
+**Long chunks** (since 0.13.0, only with one card). There most of the time goes into bringing experts from RAM, and a chunk of eight times as many tokens needs far less than eight times as many of them. So a long prompt that is alone is
+read in chunks of up to 16,384 tokens. Their parts of 2,048 go through the mixers one after the other, each from the state that the one before has left; only the experts are calculated for the whole chunk, each brought once (`Room`, `Span` in
+`main_card.rs`). The memory for it, 642 places of experts, is lent by the experts as long as the prompt is read, as for pictures. The last 4,160 tokens and more go in chunks of 2,048 as always: the draft model looks at them, and there are
+states to go back to. The result has the same bits. A conversation that begins in the middle of a long chunk has to wait for its end. With two cards, which hold nearly all experts, there are no long chunks.
+
 ### Searching a long context
 
 In 8 of the 40 layers every token looks at the 2,048 earlier tokens that score best with it. For the 2,048 tokens of a chunk at 390,000 that is 800 million scores per layer. Up to 0.3.1 all of
@@ -184,6 +193,11 @@ If a program demands a tool call (`tool_choice`), the server begins it, and the 
 lost. Since 0.12.0 the mark that begins a thought cannot be drawn there. With `"required"` the model may still think aloud before the name of a tool, as ordinary text, and close that like a thought: the program gets it as
 a thought, and then nothing but the call can follow. Before that it could go on with an ordinary answer, and there was no call.
 
+Since 0.13.0 a streamed tool call arrives in parts: first its name, with the first of its arguments, then the arguments as the model writes them (`Begin` and `More` in `prompt.rs`; the same in Pyroclast, where the idea comes from). Before that a
+program saw nothing until the call was complete, however long the file was that the model wrote into it. Only white space waits until something follows, because around the arguments it is left out. What the server remembers of an
+answer is still the complete call (`Call`). If an answer is cut off in the middle of a call (`max_tokens`), a program that streams has its first part and `"finish_reason": "length"`, or an item of the status `incomplete` in the
+Responses API; whoever asked for the whole answer gets no half call.
+
 Thoughts are read under all names that are in use: `reasoning_content`, `reasoning`, `thinking`, `reasoning_details`, `thinking_blocks`, parts of the type `thinking` or `reasoning` with a text or a list of
 texts, and `<think>` at the beginning of the text. Up to 0.10.1 the list, which is Mistral's own form, arrived as an empty thought, and the dashboard's chat left the thoughts out.
 
@@ -239,6 +253,9 @@ reading the code, seen nowhere). Now each block's tokens are compared before it 
 - If that happens while another chat reads, the wait may have been one of its chunk's, and its sums are wrong then. So chunks on their way count as nothing, and their tokens are read again. (Up to 0.3.2 the
   chunk went on with whatever it had: found by reading the code, seen nowhere in 2,258 answers of the log. `fault` in `lab` makes it happen: without the repair the chat's state was another one, with it every
   bit is the same as without the fault.)
+- A program that connects and then says nothing, or sends its request a byte at a time, holds one of the 64 connections. Up to 0.12.0 it could do so for 120 s with every byte, and 64 of them kept everybody else out.
+  Since 0.13.0 a request has 30 s to arrive, and when all places are taken, the connection that has been silent for the longest time makes room (`Shared::make_room`). Whether somebody may ask at all is decided before the body
+  is read: up to 256 MB of it would lie in RAM, which the experts need.
 - Every expert has a checksum, taken while it is loaded, and so has every piece of the picture reader. Those in RAM are checked after loading, before each copy to the main card, and round and round in the background.
   A changed one is read from the model file again and gets another page of RAM; the bad page stays locked away until the engine ends.
   This is not theory: the PC this was written on has a memory cell that loses a bit, and without the check it would sit in some expert.
@@ -438,7 +455,7 @@ The finished version against 0.7.0 in the same way, both kernels twice: 1 token 
 
 The registers of `p_dot_tiles` no longer spill (76 before); reading is as fast as it was. From the same review, measured and left out: the experts' matrices for prompts with half of the columns decoded at a time
 (1,579 to 1,586 ms instead of 1,569 to 1,582 for 8,192 tokens), a pass's attention with the prompts' way of adding up values (the same time), and an expert's checksum taken while it is copied (0.224 ms both ways: after the checksum
-it is in the processor's cache anyway).
+it is in the processor's cache anyway). That last one was not the whole truth: past the cache and into the buffer that the card reads, it brought a lot in 0.13.0 (see "Reading").
 
 Version 0.8.0 (2027-01-01, 272 W). Old and new launches side by side in one start of `lab`, experts fixed, temperature 0.7, the middle of 150 passes in ms; where there are two numbers it was measured twice.
 Every pass drew the same words with the same highest scores:
@@ -503,6 +520,9 @@ Each of the six questions behind the files read 1,815 to 1,823 tokens, in 0.43 s
 196.2. The rest is as before: 42,768 tokens at 5,861 tok/s, 6,543 at 4,736, 26,021 at 5,615, and 26,022 while the other chat wrote at 2,367, whose longest pause was 72 ms. A picture of 1540 x 1540 (3,089 tokens) with its
 question took 3.8 to 4.0 s until the first word (three pictures). `check` reads another question behind 20,000 tokens from such a state, 1,804 tokens of 20,236, and gets the same bits as from the beginning.
 
+Version 0.13.0 (2027-01-02, 272 W) changes little with two cards. The same test, one run: short questions 253.7 tok/s for one chat, two together 351.2 by the clock; behind the files 235.2 and 313.9; 42,768 tokens read at 5,810 tok/s, 6,543
+at 4,739, 26,021 at 5,582, and 26,022 while the other chat wrote at 2,394, whose longest pause was 70 ms.
+
 The dashboard (0.10.0) costs nothing that could be measured. Short questions at temperature 0, 2027-01-01, 272 W, four rounds in changing order, the middle of each:
 
 | | one chat | two chats, by the clock |
@@ -540,6 +560,29 @@ Not worth it (tried on this PC):
 - The arguments of the kernels in VRAM instead of RAM: no difference.
 
 ### With one card
+
+Version 0.13.0 on this PC with one card (`lab --helper none`, 2027-01-02, 272 W, 16 lanes of PCIe 3.0, no desktop, 5,534 experts on the card and 8,802 only in RAM). Each row: two passages of 37,000 tokens, in the order they were measured.
+"Bringing an expert" is what the engine itself measures at the start, with the way over to the card.
+
+| Reading 37,000 tokens | tok/s | experts brought | bringing an expert |
+| --- | --- | --- | --- |
+| As in 0.12.0 | 1,201 and 1,382 | 35,498 and 32,070 | 681 us |
+| The new way of copying | 1,743 and 1,831 | 47,060 and 44,109 | 339 us |
+| Chunks of 8,192 in two lanes as well | 3,103 and 3,319 | 25,040 and 22,911 | |
+| **Chunks of 16,384 in one lane** | **3,439 and 3,606** | 17,302 and 15,945 | |
+| Chunks of 16,384 in two lanes | 3,310 and 3,466 | 18,332 and 16,947 | |
+| Chunks of 4,096 in two lanes | 2,543 and 2,691 | 33,916 and 31,583 | |
+| Chunks of 2,048 again | 1,823 and 1,907 | 44,174 and 41,941 | |
+
+With the old way more experts stayed with the processor, which is why fewer were brought. The rows have 8 parts of the staging area. The finished version has 16: measured later in the same start, when no expert could come back to the card any more
+(`fixed`), it read 2,710 and 2,871 instead of 2,509 and 2,677. Groups of 128 tokens per expert (`p_expert1_wide`) instead of 64 gained nothing (3,103 and 3,319 against 3,115 and 3,341 with chunks of 8,192).
+
+State and scores after 21,000 tokens had the same bits with chunks of 2,048, 8,192 and 16,384, and `check` at 20,000 passed with one card.
+
+What it costs: whoever asks while a long chunk is on its way waits for its end. A short question 1, 2.5 and 4 s after a prompt of 51,000 to 58,000 tokens had begun got its first word after 3.7, 4.1 and 7.2 s, and then wrote with pauses
+of up to 217 ms while the other one was read (still under `fixed`, which makes reading slower). The same was not measured with 0.12.0.
+
+On another PC, with older versions:
 
 Measured on 2027-01-01 with version 0.9.0 on a second PC: Ryzen 7 5800X (8 cores), 64 GB of DDR4-3000 (62.7 GiB usable), one RX 7900 XTX (PCIe 4.0 x16, default 339 W power limit, driving a three-display KDE Plasma Wayland desktop), NVMe SSD, Ubuntu 26.04.1 LTS (kernel 7.0.0) and ROCm 10.2.
 
