@@ -2,6 +2,7 @@
 /rocm
 /rocm.tar.gz
 /models
+/dist
 *.log
 *.profile
 logs/

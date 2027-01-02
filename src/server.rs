@@ -1,7 +1,7 @@
 // The OpenAI-compatible HTTP server. One thread owns the engine and lets it work on as many answers at once as it has slots; every
 // connection has its own thread that reads the request, builds the prompt, passes the answer on as it is written and keeps the books.
 use crate::board::{self, Board, Card};
-use crate::grammar::{Rules, Words};
+use crate::grammar::{Begun, Rules, Words};
 use crate::json::{q, J};
 use crate::picture::Album;
 use crate::prompt::{self, Answer, Memory, Piece, Start};
@@ -458,7 +458,7 @@ fn form(b: &J) -> Result<Option<Option<J>>, String> {
     }
 }
 
-/// How words are drawn: as the client says, and what it leaves out as the makers of the model recommend.
+/// How words are drawn: as the client says. What it leaves out is this server's choice, not what the makers of the model recommend.
 fn sampling(b: &J) -> Result<Sampling, String> {
     // `repeat_penalty` is llama.cpp's name and looks back 64 tokens, `repetition_penalty` is vLLM's and looks at everything
     let all = b.get("repeat_penalty").is_none() && b.get("repetition_penalty").is_some();
@@ -508,6 +508,8 @@ fn plan(b: &J, tk: &Arc<Tokenizer>, sh: &Shared) -> Result<Plan, (&'static str, 
         (Some(r), Some(n)) => Some(r.budget(n)),
         (None, Some(n)) => Some(Rules::text(words()).map_err(bad)?.budget(n)),
     };
+    let begun = match p.start { Start::Text => Begun::No, Start::ToolName => Begun::Name, Start::ToolArgs(_) => Begun::Args };
+    let rules = if begun == Begun::No { rules } else { Some(match rules { Some(r) => r, None => Rules::text(words()).map_err(bad)? }.begun(begun)) };
     // room for at least a short answer; the wording is the one clients know from llama.cpp
     let ctx = sh.ctx();
     if p.ids.len() + 64 > ctx { return Err(("exceed_context_size_error", format!("request ({} tokens) exceeds the available context size ({ctx} tokens), try increasing it", p.ids.len()))); }

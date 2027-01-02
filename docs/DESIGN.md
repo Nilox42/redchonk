@@ -148,6 +148,12 @@ Contexts grow in blocks of 4,096 tokens (40 MiB), and the experts in the way lea
 block per step so that the other chat does not notice, and comes back the same way. Every 2 MiB of it get a checksum before they lie in RAM. A block that has changed there is
 not used: the conversation goes on from its newest mark before it, and the rest is read again.
 
+A conversation can only go on from a place whose recurrent state (31.6 MB) was kept: a mark. There is one at the end of every prompt, one where the first question begins (behind system prompt and tools, from 1,024 tokens
+on), and one where a prompt leaves a conversation that is known, if more than 1,024 tokens follow. Since 0.12.0 the last two chunks that end at least 64 tokens before a prompt's end get one, too, if it saves at least
+4,096 tokens: another question behind the same files is another conversation from its first different word on, and up to 0.11.1 it read all of them again. Now it reads the last 64 to 2,111 tokens of the files and the
+question, or one chunk more if the questions differ that early. It gets a place of its own: the conversation before it stays as it is, and two chats about the same files do not push each other out. These marks stay in RAM,
+the SSD does not get them. The idea is Pyroclast's.
+
 ## Conversations on the SSD
 
 What was on the card or in RAM is gone when the PC is off, and 328,000 tokens took 81 s to read again. So conversations of 8,192 tokens and more also go to a folder on the SSD (`--disk`):
@@ -173,6 +179,10 @@ the model repeat old thoughts word for word, which ended when they were gone.
 
 Checked with the 31 real conversations on the SSD of the PC above (2027-01-01, `stored_chats_are_known_again`): of 2,257 answers, 1,937 had thoughts. Looked for without them, all 1,937 were found with the right ones. With the model itself (0.10.2, two cards, temperature 0) two short chats, one of them with a tool call, had 143 and 215 tokens with their thoughts,
 whether the program sent them or the server put them back, and 1 token was read of each; the first had 58 without them. The speed of writing did not change.
+
+If a program demands a tool call (`tool_choice`), the server begins it, and the model writes on from there. Up to 0.11.1 it could begin a thought in the middle of it, which at `"reasoning_effort": "max"` it did, and the call was
+lost. Since 0.12.0 the mark that begins a thought cannot be drawn there. With `"required"` the model may still think aloud before the name of a tool, as ordinary text, and close that like a thought: the program gets it as
+a thought, and then nothing but the call can follow. Before that it could go on with an ordinary answer, and there was no call.
 
 Thoughts are read under all names that are in use: `reasoning_content`, `reasoning`, `thinking`, `reasoning_details`, `thinking_blocks`, parts of the type `thinking` or `reasoning` with a text or a list of
 texts, and `<think>` at the beginning of the text. Up to 0.10.1 the list, which is Mistral's own form, arrived as an empty thought, and the dashboard's chat left the thoughts out.
@@ -478,7 +488,20 @@ writing chat, state and scores are those of 0.8.1, bit for bit. `tools/speed.py`
 
 Reading: 42,768 tokens at 5,932 tok/s, 6,543 at 4,398, 26,022 at 5,403, and the same number while the other chat wrote at 2,376, whose longest pause was 58 ms. The 66.8 by the clock are no mistake: another question behind
 the same files is another conversation from the first different word on, and there is no state to go back to at that place, so the files were read again each time (7.2 to 7.7 s). In the next row the same questions came again,
-and nothing had to be read. Older versions do the same.
+and nothing had to be read. Older versions do the same, and 0.10 and 0.11, too.
+
+Version 0.12.0 (2027-01-02, 272 W) keeps a state near the end of every long prompt (see "Memory of the main card"). `tools/speed.py` with default settings, one run, the same questions and the same 42,768 tokens of files:
+
+| | each chat | all together, by the clock |
+| --- | --- | --- |
+| One chat, 12 short questions | 249.6 tok/s | 241.2 tok/s |
+| One chat, 6 questions behind the files | 245.0 | 196.2 |
+| Two chats, 12 short questions | 204.8 | 356.3 |
+| Two chats, 6 questions behind the files | 190.7 | 315.0 |
+
+Each of the six questions behind the files read 1,815 to 1,823 tokens, in 0.43 s the first and 0.72 s the others, where the chat before had to go to RAM first. The files alone had taken 7.30 s. So 66.8 by the clock became
+196.2. The rest is as before: 42,768 tokens at 5,861 tok/s, 6,543 at 4,736, 26,021 at 5,615, and 26,022 while the other chat wrote at 2,367, whose longest pause was 72 ms. A picture of 1540 x 1540 (3,089 tokens) with its
+question took 3.8 to 4.0 s until the first word (three pictures). `check` reads another question behind 20,000 tokens from such a state, 1,804 tokens of 20,236, and gets the same bits as from the beginning.
 
 The dashboard (0.10.0) costs nothing that could be measured. Short questions at temperature 0, 2027-01-01, 272 W, four rounds in changing order, the middle of each:
 
@@ -545,7 +568,7 @@ Server startup and footprint (`--reserve 1.5`, with picture reader): 51.0 s on t
 | Reading alone, 25,977 tokens | 1,733 / — tok/s | 1,764 / 1,753 tok/s |
 | Reading 25,977 tokens while another chat writes | 1,136 / — tok/s (618 pieces, max pause 113 ms) | 1,129 / 1,137 tok/s (616–617 pieces, max pause 115 / 107 ms) |
 
-"One chat, behind the files" is so much slower by the clock because the files are read again for each new question (see 0.9.0 above): a state to go back to is only kept where more than 1,024 tokens follow, and the questions have about 15.
+"One chat, behind the files" is so much slower by the clock because the files are read again for each new question (see 0.9.0 above): a state to go back to was only kept where more than 1,024 tokens follow, and the questions have about 15. Since 0.12.0 there is one near the end of the files, too; with one card that has not been measured.
 
 A 1540 x 1540 picture with `"What is this?"`, alone on the learned server (3,099 prompt tokens, uncached, two runs): **5.08 s** and **5.00 s** for the prompt (6.30 s and 5.99 s total including the 125- and 143-token answers).
 

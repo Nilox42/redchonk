@@ -1,7 +1,7 @@
 // Answers that must be JSON: a JSON schema becomes a grammar over bytes, the grammar a state machine that is built while it is
 // used, and the machine says which tokens may come next. A schema keyword this cannot enforce is an error, never ignored.
 use crate::json::{q, J};
-use crate::tok::{Tokenizer, CALLS, EOS, THINK, THINK_END};
+use crate::tok::{Tokenizer, ARGS, CALLS, EOS, THINK, THINK_END};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -723,20 +723,32 @@ enum Phase { /// nothing written yet
 /// What the answer may look like: thoughts first if it likes, then JSON (or a tool call, if there are tools).
 pub struct Rules { m: Machine, at: u32, phase: Phase, tools: bool, words: Arc<Words>, /// only the thought is limited, not the answer
     pub free: bool, /// how many tokens a thought may still have
-    left: Option<usize>, pub redrawn: usize }
+    left: Option<usize>, begun: Begun, pub redrawn: usize }
+/// How far a tool call is that the server has begun. In the middle of a thought it would be lost.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Begun { No, /// its name comes next. The model may think aloud before it, as ordinary text, and close that like a thought
+    Name, /// such a thought is closed: now the call, and nothing else
+    Closed, Args }
 impl Rules {
     /// `schema`: None for any JSON object. `think`: whether the answer may begin with thoughts.
     pub fn new(schema: Option<&J>, words: Arc<Words>, think: bool, tools: bool) -> Result<Rules, String> {
         let m = machine(schema)?;
-        Ok(Rules { at: m.start, m, phase: if think { Phase::Open } else { Phase::Json }, tools, words, free: false, left: None, redrawn: 0 })
+        Ok(Rules { at: m.start, m, phase: if think { Phase::Open } else { Phase::Json }, tools, words, free: false, left: None, begun: Begun::No, redrawn: 0 })
     }
     /// Free text, for `budget`.
     pub fn text(words: Arc<Words>) -> Result<Rules, String> { Ok(Rules { free: true, ..Rules::new(None, words, true, true)? }) }
     /// Ends a thought after `n` tokens: then only the mark that closes it is allowed.
     pub fn budget(mut self, n: usize) -> Rules { self.left = Some(n); self }
+    /// The answer is a tool call that the server has begun, up to its name or its arguments.
+    pub fn begun(mut self, how: Begun) -> Rules { self.begun = how; self }
+    /// What a begun call rules out, whatever else holds.
+    fn breaks(&self, id: u32) -> bool {
+        match self.begun { Begun::No => false, Begun::Name => id == THINK, Begun::Closed => id != CALLS, Begun::Args => matches!(id, THINK | THINK_END) }
+    }
     fn spent(&self) -> bool { (self.phase, self.left) == (Phase::Thinking, Some(0)) }
     pub fn allows(&mut self, id: u32) -> bool {
         if self.spent() { return id == THINK_END; }
+        if self.breaks(id) { return false; }
         if self.free { return true; }
         let special = self.words.tk.is_special(id);
         match self.phase {
@@ -749,6 +761,7 @@ impl Rules {
     /// Takes in a token that is allowed.
     pub fn take(&mut self, id: u32) {
         if let (Phase::Thinking, Some(n)) = (self.phase, &mut self.left) { *n = n.saturating_sub(1); }
+        if self.begun != Begun::No { match id { CALLS => self.begun = Begun::Name, ARGS => self.begun = Begun::Args, THINK_END => self.begun = Begun::Closed, _ => {} } }
         if self.free { if id == THINK { self.phase = Phase::Thinking; } else if id == THINK_END { self.phase = Phase::Open; } return; }
         match (self.phase, id) {
             (Phase::Call, _) | (_, EOS) => {}
@@ -767,6 +780,7 @@ impl Rules {
     pub fn mask(&mut self, logits: &mut [f32]) {
         self.redrawn += 1;
         if self.spent() { for (i, l) in logits.iter_mut().enumerate() { if i != THINK_END as usize { *l = f32::NEG_INFINITY; } } return; }
+        if self.begun != Begun::No { for (i, l) in logits.iter_mut().enumerate() { if self.breaks(i as u32) { *l = f32::NEG_INFINITY; } } }
         if self.free { return; }
         let mut ok = vec![false; logits.len()];
         let usual = self.words.tk.usual();
@@ -934,6 +948,29 @@ mod tests {
                 if !json { assert_eq!(free(&mut r), tk.len()); for _ in 0..20 { r.take(word); assert!(r.allows(word) && r.allows(EOS)); } }
                 else { let b = tk.encode("{")[0]; assert!(r.allows(b)); }
             }
+        }
+    }
+    /// A tool call that the server has begun cannot be lost in a thought.
+    #[test] #[ignore] fn a_begun_call_has_no_thoughts() {
+        let tk = real();
+        let words = Arc::new(Words::new(tk.clone()));
+        let word = tk.encode("well")[0];
+        for budget in [None, Some(0), Some(9)] {
+            let walk = |how: Begun, steps: &[(u32, &[u32])]| {
+                let mut r = Rules::text(words.clone()).unwrap().begun(how);
+                if let Some(n) = budget { r = r.budget(n); }
+                for &(id, forbidden) in steps {
+                    let mut l = vec![0f32; tk.len()];
+                    r.mask(&mut l);
+                    let gone: Vec<u32> = (0..tk.len() as u32).filter(|&i| l[i as usize] != 0.0).collect();
+                    assert!(r.allows(id) && gone.iter().all(|&i| !r.allows(i)));
+                    if forbidden.is_empty() { assert_eq!(gone.len(), tk.len() - 1); } else { assert_eq!(gone, forbidden); } // empty: nothing else goes
+                    r.take(id);
+                }
+            };
+            let (name, args): (&[u32], &[u32]) = (&[THINK], &[THINK, THINK_END]);
+            walk(Begun::Args, &[(word, args), (word, args), (CALLS, args), (word, name), (ARGS, name), (word, args), (EOS, args)]);
+            walk(Begun::Name, &[(word, name), (THINK_END, name), (CALLS, &[]), (word, name), (ARGS, name), (word, args), (EOS, args)]);
         }
     }
     #[test] #[ignore] fn real_words() {

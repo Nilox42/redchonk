@@ -245,6 +245,25 @@ fn checks(e: &mut RedChonk, mut t: What) -> Result<(), String> {
             if lost { say(have == if p / 2 <= 3 * KV_POS { p / 2 } else { 0 } && after.iter().zip(&one).all(|(a, b)| kl(a, b).0 < 0.02), format!("begun with what chat 0 had until it got another text, {have} tokens kept, the others read again: {}", far(&one, &after))); }
             else { say(have == p && after.iter().zip(&one).all(|(a, b)| kl(a, b).0 < 0.02), format!("begun with what chat 0 has: {}", if bits(&one, &after) { "the same bits".into() } else { far(&one, &after) })); }
         }
+        // another question behind the same text: only the end is read again, and the first conversation stays as it is
+        if p > SAVING + QUESTION + e.opt.chunk && e.chats.len() > 1 {
+            e.keep_room = true;
+            for i in 1..e.chats.len() { e.clear(i); }
+            e.teach(0, &text[..p], 0)?;
+            let other = [&text[..p - QUESTION], &ids(behind + 9000, 300)].concat();
+            let state = |e: &RedChonk, i: usize| e.take(e.main.state(i, e.chats[i].ring), STATE).bytes;
+            let (chat, mut mv) = e.place(&other);
+            while !e.move_on(chat, &mut mv) {}
+            let have = e.chats[chat].tokens.len();
+            e.teach(chat, &other, have)?;
+            let first = have + (other.len() - have - 1) / e.opt.chunk * e.opt.chunk;
+            let (a, x) = (e.chunk_rows(other.len(), other.len() - 2, first), state(e, chat));
+            e.teach(chat, &other, 0)?;
+            let (b, y) = (e.chunk_rows(other.len(), other.len() - 2, first), state(e, chat));
+            e.keep_room = false;
+            let good = chat != 0 && e.chats[0].tokens.len() == p && (p - QUESTION).checked_sub(have).is_some_and(|x| x <= 2 * e.opt.chunk) && bits(&a, &b) && x == y;
+            say(good, format!("another question behind the same text, as chat {chat}, {} of {} tokens read: {}", other.len() - have, other.len(), if bits(&a, &b) && x == y { "the same bits as read from the beginning".into() } else { far(&a, &b) }));
+        }
         // set aside in RAM and back, once unharmed and once with a bit that has changed there
         for harm in [false, true] {
             e.keep_room = true;
@@ -472,7 +491,7 @@ pub fn lab(t: Trial) -> Result<(), String> {
                 deep = if num(1)? > 0 { next(num(1)? - 1) } else { vec![] };
                 let t0 = Instant::now();
                 e.teach(0, &deep, 0)?;
-                if !deep.is_empty() { e.mark(0, true); }
+                if !deep.is_empty() { e.mark(0, true, false); }
                 println!("{line}: {:.0} ms, {} experts on the main card", ms(t0), e.cache.on_main());
                 continue;
             }

@@ -7,6 +7,7 @@ export REDCHONK_ROCM LD_LIBRARY_PATH=$REDCHONK_ROCM/lib${LD_LIBRARY_PATH:+:$LD_L
 export REDCHONK_MODEL=${REDCHONK_MODEL:-$here/models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf}
 # ROCm must not page-lock memory by itself: the experts in RAM are tens of GiB, and the system could never move or give back any of it
 export HSA_USERPTR_FOR_PAGED_MEM=0 GPU_PINNED_MIN_XFER_SIZE=1048576
-[ -x "$here/target/release/redchonk" ] || { echo "RedChonk is not built yet: run ./setup.sh first" >&2; exit 1; }
+program=$here/target/release/redchonk; [ -x "$program" ] || program=$here/redchonk # built here, or finished from the archive of a release
+[ -x "$program" ] || { echo "RedChonk is not built yet: run ./setup.sh first" >&2; exit 1; }
 [ $# = 0 ] && set -- serve
-exec "$here/target/release/redchonk" "$@"
+exec "$program" "$@"

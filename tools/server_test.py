@@ -91,6 +91,13 @@ check("an answer sent back with other spaces is not read again", changed and w["
 rules = {"role": "system", "content": f"You are test {random.randrange(10**6)}. Rules:\n" + "".join(f"Rule {i}: never say {i * 31 % 997}.\n" for i in range(300))}
 n1 = stream({"messages": [rules, u("Say hi.")], "max_tokens": 30}); stream({"messages": [u("Something else entirely?")], "max_tokens": 10}); n2 = stream({"messages": [rules, u("Name a colour.")], "max_tokens": 30})
 check("a new chat does not read the same instructions again", unread(n1) > 2000 and unread(n2) < 40, f"read {unread(n1)}, then {unread(n2)} tokens")
+# the same text in one message, with another question behind it: only its end is read again, and the first chat is still there
+text = f"Notes {random.randrange(10**6)}.\n" + "".join(f"Note {i}: box {i * 37 % 1009} holds {i * 53 % 997} screws.\n" for i in range(560))
+n1 = stream({"messages": [u(text + "\nWhat does box 37 hold? One short sentence.")], "max_tokens": 200, "reasoning_effort": "none", "temperature": 0})
+n2 = stream({"messages": [u(text + "\nHow many screws are in box 74? Only the number.")], "max_tokens": 200, "reasoning_effort": "none", "temperature": 0})
+n3 = stream({"messages": [u(text + "\nWhat does box 37 hold? One short sentence."), {"role": "assistant", "content": n1["text"]}, u("Thank you. Say bye.")], "max_tokens": 30, "reasoning_effort": "none", "temperature": 0})
+check("another question behind the same text", unread(n1) > 6000 and unread(n2) < 2300 and "53" in n1["text"] and "106" in n2["text"], f"read {unread(n1)}, then {unread(n2)} tokens: {n1['text'][:60]!r}, {n2['text'][:30]!r}")
+check("the first chat behind that text goes on", unread(n3) < 60, f"read {unread(n3)} of {n3['usage']['prompt_tokens']} tokens")
 s = stream({"messages": [u("Write a Python file fizz.py with a fizzbuzz function, 3 unit tests, and a docstring containing \"quotes\" and a backslash \\.")], "tools": T, "temperature": 0.7, "seed": 1})
 a = json.loads(s["calls"][0]["function"]["arguments"]) if s["calls"] else {}
 why = ""
@@ -106,6 +113,10 @@ c, r = post({"messages": [u("Hello there! I fly to Paris tomorrow.")], "tools": 
 check("forced tool", c == 200 and r["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "get_weather" and r["choices"][0]["finish_reason"] == "tool_calls")
 c, r = post({"messages": [u("Weather in Rome?")], "tools": T, "tool_choice": "required", "temperature": 0})
 check("required tool", c == 200 and r["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "get_weather")
+# the model wants to think first, even within a call that the server has begun, and where nobody asked for anything it would rather talk
+for name, choice, text, effort in [("forced", {"type": "function", "function": {"name": "get_weather"}}, "Hello there! I fly to Paris tomorrow.", "max")] + [("required", "required", t, e) for t in ("Weather in Rome?", "Hello there! I fly to Paris tomorrow.") for e in ("none", "high", "max")]:
+    c, r = post({"messages": [u(text)], "tools": T, "tool_choice": choice, "max_tokens": 2000, "temperature": 0, "reasoning_effort": effort})
+    check(f"{name} tool at effort {effort}: {text[:16]}", c == 200 and [x["function"]["name"] for x in r["choices"][0]["message"].get("tool_calls") or []] == ["get_weather"], json.dumps(r["choices"][0]["message"])[:150])
 
 # limits and errors
 c, r = post({"messages": [u("Count from 1 to 50, separated by spaces.")], "stop": ["12"], "temperature": 0, "reasoning_effort": "none"})

@@ -23,19 +23,20 @@ and what was tried and did not help.
 
 | Two RX 7900 XTX | | Version |
 | --- | --- | --- |
-| One chat writes, short questions | 252 tokens/s | 0.9.0 |
-| One chat writes, behind 42,800 tokens of files | 245 tokens/s | 0.9.0 |
-| Two chats write, together, short questions | 350 tokens/s | 0.9.0 |
-| Two chats write, together, behind the files | 319 tokens/s | 0.9.0 |
+| One chat writes, short questions | 250 tokens/s | 0.12.0 |
+| One chat writes, behind 42,800 tokens of files | 245 tokens/s | 0.12.0 |
+| Two chats write, together, short questions | 356 tokens/s | 0.12.0 |
+| Two chats write, together, behind the files | 315 tokens/s | 0.12.0 |
 | Two chats of 395,000 tokens each write, together | 213 tokens/s | 0.3.2, older draft model |
-| Reading 42,768 tokens | 5,932 tokens/s | 0.9.0 |
-| Reading 26,022 tokens, alone | 5,403 tokens/s | 0.9.0 |
-| The same while the other chat writes | 2,376 tokens/s; the other chat's longest pause was 58 ms | 0.9.0 |
+| Reading 42,768 tokens of files | 5,861 tokens/s: 7.3 s | 0.12.0 |
+| Another question behind the same files | 0.4 to 0.7 s until it is read | 0.12.0 |
+| Reading 26,021 tokens, alone | 5,615 tokens/s | 0.12.0 |
+| The same while the other chat writes | 2,367 tokens/s; the other chat's longest pause was 72 ms | 0.12.0 |
 | Reading on behind 300,000 tokens, up to 395,000 | 3,326 and 3,813 tokens/s | 0.3.2 |
 | Longest pause of a chat while the other one reads, both near 395,000 tokens | 109 ms | 0.3.2 |
-| A picture of 1540 x 1540, with its question | 3.7 s | 0.3.0 |
+| A picture of 1540 x 1540, with its question | 3.8 to 4.0 s | 0.12.0 |
 
-The rows of 0.9.0 come from one run of `tools/speed.py`: answers of up to 700 tokens at temperature 0.7. The 213 tokens/s were measured at temperature 0.
+The rows of 0.12.0 come from one run of `tools/speed.py`, apart from the picture: answers of up to 700 tokens at temperature 0.7. The 213 tokens/s were measured at temperature 0.
 
 **With one card**, on another PC: a Ryzen 7 5800X, 64 GB of DDR4-3000 and one RX 7900 XTX at its usual 339 W, which also draws the desktop on three screens; Ubuntu 26.04 and ROCm 10.2. Two runs of `tools/speed.py` each, after the
 server had learned which experts are busy. What else is open takes graphics memory and RAM away from the engine, and that shows:
@@ -65,13 +66,18 @@ No speed comes from lower precision or left-out experts. The scores agree with t
 - **RAM:** 64 GB. With two cards the experts take about 22 GiB of it. With one card the whole program took 49 GiB: then close other large programs.
 - **Processor:** x86-64 with AVX2, FMA and F16C. An old one is enough with two cards; with one it calculates 12 to 32% of the experts, and its cores count.
 - **Drive:** about 75 GB free, best on an SSD: the whole model is read at every start.
-- **Linux** with the `amdgpu` driver of its kernel, [Rust](https://rustup.rs), and `curl tar gcc python3 python3-numpy python3-pil`. ROCm need not be installed: the setup fetches its own copy into the folder.
+- **Linux** with the `amdgpu` driver of its kernel and `curl tar python3 python3-numpy python3-pil`; to build it yourself also [Rust](https://rustup.rs) and `gcc`. ROCm need not be installed: the setup fetches its own copy into the folder.
 
 ## Start
 
-Download this repository, then in its folder:
+There are two ways to get it:
 
-    ./setup.sh          # checks the PC, loads ROCm and the model (about 60 GB), builds
+- **The finished program:** `redchonk-VERSION-linux-x86_64.tar.gz` from the [releases](../../releases). It needs glibc 2.39 or newer, as in Debian 13 or Ubuntu 24.04.
+- **The source code:** this repository. `setup.sh` then builds the program, which takes a minute or two.
+
+Unpack it, then in its folder:
+
+    ./setup.sh          # checks the PC, loads ROCm and the model (about 60 GB), builds the program if it is not there
     ./start.sh          # the server, on http://127.0.0.1:8082/v1
 
 Then open **http://127.0.0.1:8082/** in a browser: the [dashboard](#dashboard) shows what the engine does, also while the model loads, and has a small chat to try it.
@@ -110,7 +116,7 @@ The defaults are those of the PC above, and a good start everywhere.
 - **Keep the draft model.** It only makes suggestions: every word is still drawn from the big model's own chances.
 - **Keep old conversations with `--disk FOLDER`** if you go back to long ones after a restart: 145,000 tokens were back in 2.2 s instead of being read again in 27 s. It is off by default, because the
   conversations lie in that folder **unencrypted**. It writes 100 to 200 MB per turn of a long chat.
-- **Watch the heat.** Reading loads the card fully; the hotspot of the main card reached 111 C at the usual 303 W. Limiting it to 272 W made that 106 C in short runs and cost little: 254 and 261 instead of 262 and 264 tokens/s for
+- **Watch the heat.** Reading loads the card fully; the hotspot of the main card reached 111 C at the usual 303 W. Limiting it to 272 W made that 106 C in short runs (109 C when 500,000 new tokens were read at a stretch) and cost little: 254 and 261 instead of 262 and 264 tokens/s for
   two chats. After a minute of steady reading it still got to 110 C, so let air in.
   Loading the model several times in a row also heats an NVMe drive.
 - **A desktop on the same card:** the engine sees what the desktop holds and leaves 1 GiB free beside it. Whoever opens programs that need more of the card, such as games, gives more at the start: `--reserve 2`. If the graphics memory runs out, the desktop
@@ -195,7 +201,7 @@ To start it with the PC, put your folder and user into `deploy/redchonk.service`
     python3 tools/server_test.py [PORT]         checks a running server from outside
     python3 tools/speed.py [PORT]               how fast a running server is, with the same questions on every PC
 
-`cargo` looks for ROCm in `REDCHONK_ROCM`, then in `rocm/` here or beside the repository, then in `/opt/rocm`.
+The lines with `cargo` need the source code. `cargo` looks for ROCm in `REDCHONK_ROCM`, then in `rocm/` here or beside the repository, then in `/opt/rocm`.
 
 `check` also saves a conversation and reads it back, in the folder for temporary files. If that is in RAM and RAM is scarce, as with one card: `mkdir -p target/tmp && TMPDIR=$PWD/target/tmp ./start.sh check`.
 
@@ -226,4 +232,4 @@ Both are welcome. This repository is a mirror of my own GitLab, so pull requests
 
 RedChonk is under the [PolyForm Noncommercial License 1.0.0](LICENSE): you may use, change and share it for any noncommercial purpose. Commercial use is not allowed. That makes it source-available, not open source.
 
-The parts that come from Pyroclast are under the [MIT licence](LICENSE-PYROCLAST-MIT), and stay so. The model, the draft model and ROCm have licences of their own; they are not part of this repository.
+The parts that come from Pyroclast are under the [MIT licence](LICENSE-PYROCLAST-MIT), and stay so. The model, the draft model and ROCm have licences of their own; they are not part of this repository. The finished program also contains parts of Rust's library and of AMD's device library: [their licences](licences) are in its archive.

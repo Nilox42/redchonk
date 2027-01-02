@@ -1,5 +1,5 @@
 #!/bin/bash
-# Fetches what RedChonk needs and builds it. Run it again after an error: what is there stays, and a download that broke off goes on.
+# Fetches what RedChonk needs and, from the source code, builds it. Run it again after an error: what is there stays, and a download that broke off goes on.
 #   rocm/     AMD's ROCm 10.2: the compiler for the kernels and the HIP runtime. 2.8 GB to load, 11 GB unpacked. Not with REDCHONK_ROCM=/path/to/rocm.
 #   models/   the model (53.4 GB), its picture reader (3.4 GB; not with ./setup.sh --no-pictures) and its draft model (1 GB, becomes 0.35 GB)
 set -euo pipefail
@@ -9,14 +9,18 @@ MODEL=NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
 EYES=mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf
 DRAFT=NemoChonk-DFlash2-RedHat-Q4_0_Q8cb.gguf
 pictures=yes; [ "${1:-}" = --no-pictures ] && pictures=no
+finished=no; [ -x redchonk ] && [ ! -e Cargo.toml ] && finished=yes # the archive of a release has the program and no source code
 say() { echo "== $*"; }
 stop() { echo "setup.sh: $*" >&2; exit 1; }
 
 say "Looking at this PC"
 [ "$(uname -sm)" = "Linux x86_64" ] || stop "RedChonk runs on Linux x86-64 only"
 grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo && grep -qw f16c /proc/cpuinfo || stop "the processor needs AVX2, FMA and F16C"
-for t in curl tar sha256sum python3 cc; do command -v $t > /dev/null || stop "$t is missing. On Debian or Ubuntu: sudo apt install curl tar coreutils python3 gcc"; done
-command -v cargo > /dev/null || stop "Rust is missing: see https://rustup.rs, then open a new shell"
+if [ $finished = yes ]; then
+  ./redchonk --version > /dev/null 2>&1 || stop "the finished program does not start here. It needs glibc 2.39 or newer (Debian 13, Ubuntu 24.04). On an older system take the source code: its setup.sh builds the program there"
+fi
+for t in curl tar sha256sum python3 $([ $finished = yes ] || echo cc); do command -v $t > /dev/null || stop "$t is missing. On Debian or Ubuntu: sudo apt install curl tar coreutils python3 gcc"; done
+[ $finished = yes ] || command -v cargo > /dev/null || stop "Rust is missing: see https://rustup.rs, then open a new shell"
 python3 -c "import numpy" 2> /dev/null || stop "numpy is missing (it makes the draft model's file). On Debian or Ubuntu: sudo apt install python3-numpy"
 [ $pictures = no ] || python3 -I -c "import PIL" 2> /dev/null || stop "Pillow is missing (it opens pictures; needs system python3-pil, not only a virtualenv). On Debian or Ubuntu: sudo apt install python3-pil. Or go without: ./setup.sh --no-pictures"
 [ -e /dev/kfd ] || stop "there is no /dev/kfd: the kernel's amdgpu driver does not run, or has no compute part"
@@ -60,6 +64,5 @@ if [ -e models/$DRAFT ]; then echo "   models/$DRAFT is there"; else
   python3 tools/draft_model.py models/draft models/$DRAFT.part && mv models/$DRAFT.part models/$DRAFT && rm -r models/draft
 fi
 
-say "Building"
-cargo build --release
+if [ $finished = no ]; then say "Building"; cargo build --release; fi
 say "Done. ./start.sh starts the server, ./start.sh chat talks to the model, ./start.sh check tests the engine on this PC."

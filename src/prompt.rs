@@ -387,7 +387,11 @@ impl Answer {
         match id {
             tok::EOS | tok::BOS | tok::INST => { self.end_call(out, true); self.ended = id == tok::EOS; return false; }
             tok::THINK => self.mode = Mode::Think,
-            tok::THINK_END => self.mode = Mode::Text,
+            tok::THINK_END => {
+                // what stood where a name belongs was a thought, see `call`
+                if self.mode == Mode::Name { let t = std::mem::take(&mut self.name); if !t.trim().is_empty() { out.push(Piece::Think(t.trim().into())); } }
+                self.mode = Mode::Text;
+            }
             tok::CALLS => {
                 self.end_call(out, true);
                 if self.one_call && self.calls > 0 { return false; }
@@ -515,6 +519,10 @@ mod tests {
         let (p, _) = run(&mut a, &[(T, b"I'll call.get_weather"), (tok::ARGS, b""), (T, b"{}"), (tok::CALLS, b""), (T, b"my_weather"), (tok::ARGS, b""), (tok::EOS, b"")]);
         let call = |n: &str| Piece::Call { name: n.into(), args: "{}".into() };
         assert_eq!(p, vec![Piece::Think("I'll call.".into()), call("get_weather"), call("my_weather")]);
+        // closed like a thought, with the call behind it
+        let mut a = Answer::new(&Start::ToolName, vec![], false, vec!["get_weather".into()]);
+        let (p, _) = run(&mut a, &[(T, b"I'll call it"), (tok::THINK_END, b""), (tok::CALLS, b""), (T, b"get_weather"), (tok::ARGS, b""), (T, b"{}"), (tok::EOS, b"")]);
+        assert_eq!(p, vec![Piece::Think("I'll call it".into()), call("get_weather")]);
     }
     #[test] fn same_meaning() {
         let m = |s: &str| { let j = J::parse(s).unwrap(); let t = Turn::of(&j).unwrap(); meaning(&t.think, &t.text, t.calls()) };

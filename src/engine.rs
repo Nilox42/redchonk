@@ -55,6 +55,8 @@ const REST: Duration = Duration::from_secs(120); // a conversation that nobody h
 const WAITING: usize = 2 << 30; // bytes in RAM that the SSD has not taken yet, at most
 const CLOSING: Duration = Duration::from_secs(75); // for saving at the end: systemd waits for 120 s
 const MARKS: usize = 12; // recurrent states kept per chat to go back to
+const QUESTION: usize = 64; // tokens at the end of a prompt that are the first to be others the next time
+const SAVING: usize = 4096; // tokens that a state near a prompt's end must save from being read again: fewer are not worth 32 MB of RAM
 const CPU_TASKS: usize = 16384; // routed pairs the processor may take in one layer of a chunk
 const PATIENCE: f64 = 5.0; // seconds: longer than any wait inside a kernel
 const SPARE: usize = 3 << 30; // bytes of RAM that conversations set aside leave to others
@@ -120,9 +122,10 @@ enum Swap { /// their old experts have left the table; once this event has passe
     Leaving(Event), Loading(Arc<AtomicBool>) }
 
 // ---------------------------------------------------------------- conversations
-/// A recurrent state to go back to, after `pos` tokens. `base`: other conversations are likely to branch off there.
+/// A recurrent state to go back to, after `pos` tokens. `base`: other conversations are likely to branch off there. `tail`: shortly before the end of a
+/// prompt, for another question behind the same texts; only in RAM, the SSD does not get it.
 #[derive(Clone)]
-struct Mark { pos: usize, state: Arc<Kept>, base: bool }
+struct Mark { pos: usize, state: Arc<Kept>, base: bool, tail: bool }
 /// A conversation set aside in RAM, bit for bit: context in whole blocks, state, marks.
 struct Parked { tokens: Vec<u32>, kv: Vec<Arc<Kept>>, state: Arc<Kept>, marks: Vec<Mark>, used: u64 }
 impl Parked {
@@ -135,8 +138,11 @@ fn keeps(tokens: &[u32], marks: impl Iterator<Item = usize>, ids: &[u32]) -> usi
 }
 fn places(marks: &[Mark]) -> impl Iterator<Item = usize> + '_ { marks.iter().map(|m| m.pos) }
 fn points(marks: &[Point]) -> impl Iterator<Item = usize> + '_ { marks.iter().map(|m| m.pos) }
-/// The marks that a conversation takes along when it leaves the card.
-fn worth(marks: &[Mark]) -> Vec<Mark> { let newest = marks.len().saturating_sub(3); marks.iter().enumerate().filter(|(i, m)| m.base || *i >= newest).map(|x| x.1.clone()).collect() }
+/// The marks that a conversation takes along when it leaves the card: the newest three, and those for other conversations.
+fn worth(marks: &[Mark]) -> Vec<Mark> { let newest = marks.iter().rev().filter(|m| !m.tail).nth(2).map_or(0, |m| m.pos); marks.iter().filter(|m| m.base || m.tail || m.pos >= newest).cloned().collect() }
+/// Whether a chunk that ends after `end` of a prompt's `all` tokens is one of the last two before its question, which has at least QUESTION tokens with
+/// what the layout puts behind it. A longer question reaches back into the last chunk, so the one before counts, too. Not if a split comes later.
+fn near_end(end: usize, all: usize, chunk: usize, splits: &[usize]) -> bool { (QUESTION..QUESTION + 2 * chunk).contains(&(all - end)) && !splits.iter().any(|&s| s > end && s + QUESTION <= all) }
 fn common(a: &[u32], b: &[u32]) -> usize { a.iter().zip(b).take_while(|(a, b)| a == b).count() }
 
 #[derive(Default)]
@@ -414,13 +420,13 @@ impl RedChonk {
 
     // ------------------------------------------------------------ conversations come and go
     /// Saves a chat's recurrent state, so that a later prompt can branch off here.
-    fn mark(&mut self, chat: usize, base: bool) {
+    fn mark(&mut self, chat: usize, base: bool, tail: bool) {
         let c = &self.chats[chat];
         let pos = c.tokens.len();
         if pos == 0 || c.marks.last().is_some_and(|m| m.pos >= pos) { return; }
         let state = Arc::new(self.take(self.main.state(chat, c.ring), STATE));
         let c = &mut self.chats[chat];
-        c.marks.push(Mark { pos, state, base });
+        c.marks.push(Mark { pos, state, base, tail });
         if c.marks.len() > MARKS {
             // drop the one whose loss leaves the smallest gap
             if c.marks.iter().filter(|m| m.base).count() > 4 { c.marks.iter_mut().find(|m| m.base).unwrap().base = false; }
@@ -484,9 +490,12 @@ impl RedChonk {
         // the best one on the SSD, and how much of it
         let stored = self.disk.as_ref().and_then(|d| d.look(|all| all.iter().enumerate().map(|(i, c)| (keeps(&c.tokens, points(&c.marks), ids), i)).max())).unwrap_or((0, 0));
         let none = |keep: usize| Move { out: None, from: From::Nowhere, keep, block: 0 };
-        // the same conversation goes on, or little of another is lost
-        if let Some((keep, i)) = idle.iter().map(|&i| (kept(&self.chats[i]), i)).max() {
+        // The same conversation goes on, or little of another is lost. What could go on from a state near a prompt's end is another question behind the
+        // same texts: it gets a place of its own, or two chats about the same files would push each other out with every question.
+        let same = |c: &Chat| keeps(&c.tokens, c.marks.iter().filter(|m| !m.tail).map(|m| m.pos), ids);
+        if let Some((keep, i)) = idle.iter().map(|&i| (same(&self.chats[i]), i)).max() {
             if keep > 0 && self.chats[i].tokens.len() - keep <= (self.chats[i].tokens.len() / 4).max(1024) {
+                let keep = kept(&self.chats[i]);
                 let better = self.parked.iter().map(|p| keeps(&p.tokens, places(&p.marks), ids)).max().unwrap_or(0).max(stored.0);
                 if better <= keep + 1024 { return (i, none(keep)); }
             }
@@ -614,7 +623,7 @@ impl RedChonk {
             return false;
         }
         let end = if d.end { d.states.pop().unwrap() } else { None };
-        let mut marks: Vec<Mark> = d.marks.iter().zip(&d.states).filter_map(|(m, s)| Some(Mark { pos: m.pos, state: s.clone()?, base: m.base })).collect();
+        let mut marks: Vec<Mark> = d.marks.iter().zip(&d.states).filter_map(|(m, s)| Some(Mark { pos: m.pos, state: s.clone()?, base: m.base, tail: false })).collect();
         let to = self.main.state(chat, self.chats[chat].ring);
         if !end.is_some_and(|s| self.put(to, &s)) {
             while marks.last().is_some_and(|m| !self.put(to, &m.state)) { marks.pop(); }
@@ -633,7 +642,7 @@ impl RedChonk {
         if p.tokens.len() < LEAST || !d.fits(p.bytes()) || d.queued() > WAITING || d.look(|all| all.iter().any(|c| c.tokens == p.tokens)) { return; }
         let who = self.chats.len() + self.savers;
         let part = |k: &Arc<Kept>| d.part(who, k.clone());
-        let c = Stored { tokens: p.tokens.clone(), kv: p.kv.iter().map(part).collect(), marks: p.marks.iter().map(|m| Point { pos: m.pos, state: part(&m.state), base: m.base }).collect(), state: part(&p.state), used: SystemTime::now() };
+        let c = Stored { tokens: p.tokens.clone(), kv: p.kv.iter().map(part).collect(), marks: p.marks.iter().filter(|m| !m.tail).map(|m| Point { pos: m.pos, state: part(&m.state), base: m.base }).collect(), state: part(&p.state), used: SystemTime::now() };
         d.chat(who, c);
         self.savers += 1;
     }
@@ -657,7 +666,7 @@ impl RedChonk {
             return;
         }
         let state = d.part(x.chat, Arc::new(self.take(self.main.state(x.chat, c.ring), STATE)));
-        let marks = worth(&c.marks).iter().map(|m| Point { pos: m.pos, state: d.part(x.chat, m.state.clone()), base: m.base }).collect();
+        let marks = worth(&c.marks).iter().filter(|m| !m.tail).map(|m| Point { pos: m.pos, state: d.part(x.chat, m.state.clone()), base: m.base }).collect();
         d.chat(x.chat, Stored { tokens: c.tokens.clone(), kv: x.kv, state, marks, used: SystemTime::now() });
         self.chats[x.chat].saved = x.of;
     }
@@ -876,7 +885,8 @@ impl RedChonk {
             c.ring = (c.ring + 1) % RING;
             let end = c.tokens.len();
             let split = j.splits.contains(&end);
-            if split || end == j.want { self.mark(r.c.slot, split); }
+            let tail = !split && end < j.want && near_end(end, j.ids.len(), self.opt.chunk, &j.splits) && c.marks.last().map_or(end >= SAVING, |m| m.tail || end >= m.pos + SAVING);
+            if split || tail || end == j.want { self.mark(r.c.slot, split, tail); }
             let c = &mut self.chats[r.c.slot];
             c.look.follow(&c.tokens);
         }
@@ -1372,7 +1382,21 @@ const _: () = assert!(TAPS[4] < BLOCKS);
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn mark(pos: usize) -> Mark { Mark { pos, state: Arc::default(), base: false } }
+    fn mark(pos: usize) -> Mark { Mark { pos, state: Arc::default(), base: false, tail: false } }
+    #[test] fn states_near_the_end_of_a_prompt() {
+        let ends = |all: usize, splits: &[usize]| (1..).map(|i| i * 2048).take_while(|e| *e < all).filter(|&e| near_end(e, all, 2048, splits)).collect::<Vec<_>>();
+        assert_eq!(ends(42_768, &[]), [38_912, 40_960]);
+        assert_eq!(ends(40_960 + 63, &[]), [36_864, 38_912]); // the last one may already be within the question
+        assert_eq!(ends(42_768, &[42_500]), [0; 0]); // a better one comes
+        assert_eq!(ends(42_768, &[20_000, 42_760]), [38_912, 40_960]);
+        assert_eq!(ends(60, &[]), [0; 0]);
+    }
+    #[test] fn what_a_conversation_takes_along() {
+        let tail = |pos| Mark { tail: true, ..mark(pos) };
+        let of = |m: &[Mark]| worth(m).iter().map(|m| m.pos).collect::<Vec<_>>();
+        assert_eq!(of(&[mark(10), mark(20)]), [10, 20]);
+        assert_eq!(of(&[Mark { base: true, ..mark(5) }, mark(10), tail(15), mark(20), mark(30), tail(35), mark(40)]), [5, 15, 20, 30, 35, 40]);
+    }
     #[test] fn a_damaged_conversation_goes_on_from_a_mark() {
         let whole = |marks: &[usize]| Move { out: None, from: From::Parked(Parked { tokens: vec![1; 10_000], kv: vec![Arc::default(); 3], state: Arc::default(), marks: marks.iter().map(|&m| mark(m)).collect(), used: 0 }), keep: 10_000, block: 2 };
         let mut m = whole(&[3000, 8000, 9000]);
